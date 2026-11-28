@@ -83,6 +83,12 @@ def provision_isac_jsac_channel(config: ISACConfig | None = None, **overrides: A
     cfg = config or ISACConfig()
     if overrides:
         cfg = ISACConfig(**{**asdict(cfg), **overrides})
+    if not 0.0 <= cfg.comm_power_split <= 1.0:
+        raise ValueError("comm_power_split must be within [0, 1].")
+    if cfg.topology not in {"monostatic", "bistatic"}:
+        raise ValueError("topology must be monostatic or bistatic.")
+    if cfg.batch_size < 1 or min(cfg.num_tx, cfg.num_rx_sensing) < 1:
+        raise ValueError("ISAC requires a positive batch size and antenna counts.")
     t0 = time.perf_counter()
     set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)
@@ -113,9 +119,16 @@ def provision_isac_jsac_channel(config: ISACConfig | None = None, **overrides: A
     # Monostatic two-way round-trip tau = 2*R/c => sigma_R = (c / 2) * sigma_tau; bistatic uses factor 1.0.
     b_rms2 = (cfg.bandwidth_hz ** 2) / 12.0
     round_trip_factor = 2.0 if cfg.topology == "monostatic" else 1.0
-    range_crb_vec = SPEED_OF_LIGHT_MPS / (
-        round_trip_factor * 2.0 * math.sqrt(2.0) * math.pi * torch.sqrt((b_rms2 * sensing_snr_vec).clamp(min=1e-12))
-    )
+    # With no observation the bound is unbounded. Preserve the communication
+    # outputs and omit the unavailable sensing measurement from numeric summaries.
+    sensing_metrics: dict[str, float] = {}
+    range_crb_vec = torch.empty(0, dtype=torch.float32, device=dev)
+    if base_sensing_snr_lin > 0:
+        range_crb_vec = SPEED_OF_LIGHT_MPS / (
+            round_trip_factor * 2.0 * math.sqrt(2.0) * math.pi * torch.sqrt(b_rms2 * sensing_snr_vec)
+        )
+        sensing_metrics["sensing_snr_db"] = float(10.0 * torch.log10(torch.mean(sensing_snr_vec)).item())
+        sensing_metrics["range_rmse_crb_m"] = float(torch.median(range_crb_vec).item())
 
     # Target Echo Channel H_target[B, Nr_s, Nt] + Background Clutter Channel H_bg[B, Nr_s, Nt]
     theta_t = (torch.rand(cfg.batch_size, device=dev) - 0.5) * 1.2
@@ -155,15 +168,14 @@ def provision_isac_jsac_channel(config: ISACConfig | None = None, **overrides: A
             "range_crb_m": range_crb_vec.to(torch.float32),
         },
         metrics={
-            "sensing_snr_db": float(10.0 * torch.log10(torch.mean(sensing_snr_vec).clamp(min=1e-12)).item()),
-            "range_rmse_crb_m": float(torch.median(range_crb_vec).item()),
+            **sensing_metrics,
             "comm_snr_db": float(10.0 * torch.log10(torch.mean(comm_snr_vec).clamp(min=1e-12)).item()),
             "comm_spectral_efficiency_bps_hz": float(torch.mean(comm_rate_vec).item()),
             "mean_channel_power": float(torch.mean(h_comm.abs().pow(2)).item()),
             "two_way_delay_us": float(((d_tx_tgt + d_tgt_rx) / SPEED_OF_LIGHT_MPS) * 1e6),
             "target_doppler_hz": float(((2.0 if cfg.topology == "monostatic" else 1.5) * cfg.target_speed_mps * fc_hz) / SPEED_OF_LIGHT_MPS),
         },
-        diagnostics={"device": str(dev), "normalized_channel_power": 1.0},
+        diagnostics={"device": str(dev), "normalized_channel_power": 1.0, "sensing_observable": bool(sensing_metrics)},
         parameter_provenance=prov,
         mechanisms_used=list(META.default_mechanisms),
         standard_ids_used=list(META.standard_ids),

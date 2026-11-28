@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -73,6 +74,9 @@ class WCEVerificationDossier:
     hmac_sha256: str | None = None
     saved_paths: dict[str, str] = field(default_factory=dict)
 
+    rigor_reports: dict[str, Any] | None = None
+    composed_rigor: dict[str, Any] | None = None
+
     def body_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
@@ -88,6 +92,8 @@ class WCEVerificationDossier:
             "harq_amc": self.harq_amc,
             "calibration_report": self.calibration_report,
             "regression_comparison": self.regression_comparison,
+            **({"rigor_reports": self.rigor_reports} if self.rigor_reports is not None else {}),
+            **({"composed_rigor": self.composed_rigor} if self.composed_rigor is not None else {}),
         }
 
     def seal(self, signing_key: str | bytes | None = None) -> WCEVerificationDossier:
@@ -153,15 +159,27 @@ def build_wce_dossier(
     cal_dict = calibration_report.to_dict() if hasattr(calibration_report, "to_dict") else calibration_report
     harq_dict = harq_result.to_dict() if hasattr(harq_result, "to_dict") else harq_result
 
+    if not isinstance(rep.get("passed"), bool):
+        raise TypeError("Verification report requires a boolean passed field.")
+    checks = rep.get("checks", {})
+    red_flags = rep.get("red_flags", [])
+    if not isinstance(checks, dict) or not all(isinstance(v, bool) for v in checks.values()):
+        raise TypeError("Verification checks must be a mapping of boolean outcomes.")
+    if not isinstance(red_flags, list) or not all(isinstance(flag, str) for flag in red_flags):
+        raise TypeError("Verification red flags must be a list of strings.")
+    if rep["passed"] and (not all(checks.values()) or red_flags):
+        raise ValueError("A passing verdict contradicts failed checks or recorded red flags.")
     dossier = WCEVerificationDossier(
         schema_version="wce.dossier.v1",
         generated_at_utc=datetime.now(timezone.utc).isoformat(),
         target_name=str(rep.get("target_name", "unknown")),
         target_mode=str(rep.get("target_mode", "unknown")),
-        overall_passed=bool(rep.get("passed", False)),
+        overall_passed=rep["passed"],
         git_provenance=_get_git_provenance(cwd),
-        checks=dict(rep.get("checks") or {}),
-        red_flags=list(rep.get("red_flags") or []),
+        rigor_reports=rep.get("rigor_reports"),
+        composed_rigor=rep.get("composed_rigor"),
+        checks=dict(checks),
+        red_flags=list(red_flags),
         wce_spec=spec_dict,
         phy_validation=rep.get("phy_validation"),
         harq_amc=harq_dict or rep.get("harq_amc"),
@@ -177,12 +195,18 @@ def verify_wce_dossier_integrity(
     signing_key: str | bytes | None = None,
 ) -> dict[str, Any]:
     """Verify SHA-256 content hash and optional HMAC-SHA256 signature on a saved WCE dossier."""
-    if isinstance(dossier_or_path, (str, Path)):
-        raw = json.loads(Path(dossier_or_path).read_text(encoding="utf-8"))
-    elif isinstance(dossier_or_path, WCEVerificationDossier):
-        raw = dossier_or_path.to_dict()
-    else:
-        raw = dict(dossier_or_path)
+    invalid = {"valid": False, "sha256_valid": False, "hmac_valid": False if signing_key is not None else None}
+    try:
+        if isinstance(dossier_or_path, (str, Path)):
+            raw = json.loads(Path(dossier_or_path).read_text(encoding="utf-8"))
+        elif isinstance(dossier_or_path, WCEVerificationDossier):
+            raw = dossier_or_path.to_dict()
+        else:
+            raw = dossier_or_path
+    except (OSError, ValueError):
+        return invalid
+    if not isinstance(raw, dict) or not isinstance(raw.get("overall_passed"), bool):
+        return invalid
 
     body = {
         "schema_version": raw.get("schema_version"),
@@ -199,14 +223,19 @@ def verify_wce_dossier_integrity(
         "calibration_report": raw.get("calibration_report"),
         "regression_comparison": raw.get("regression_comparison"),
     }
+    # Historical v1 archives omit these optional fields from their signed body.
+    for key in ("rigor_reports", "composed_rigor"):
+        if raw.get(key) is not None:
+            body[key] = raw[key]
     canon = _canonical_json(body)
     expected_sha = hashlib.sha256(canon).hexdigest()
-    sha_ok = hmac.compare_digest(str(raw.get("payload_sha256", "")), expected_sha)
+    digest = raw.get("payload_sha256")
+    sha_ok = isinstance(digest, str) and digest.isascii() and hmac.compare_digest(digest, expected_sha)
 
     hmac_ok: bool | None = None
     if signing_key is not None:
         sig = raw.get("hmac_sha256")
-        if not isinstance(sig, str) or not sig:
+        if not isinstance(sig, str) or not sig.isascii():
             hmac_ok = False
         else:
             key_b = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
@@ -220,22 +249,28 @@ def verify_wce_dossier_integrity(
     }
 
 
-def _extract_summary_kpis(rep: dict[str, Any]) -> dict[str, float | None]:
-    comp = rep.get("composed_rigor") or {}
-    stats = comp.get("seed_stats") or {}
-    mean_se = stats.get("mean")
-    if mean_se is None and rep.get("rigor_reports"):
-        first = next(iter(rep["rigor_reports"].values()))
-        mean_se = (first.get("seed_stats") or {}).get("mean")
-    phy = rep.get("phy_validation") or {}
-    harq = rep.get("harq_amc") or {}
-    bler = harq.get("residual_bler") if harq else phy.get("coded_bler")
-    evm = phy.get("evm_pct")
-    return {
-        "mean_metric": float(mean_se) if mean_se is not None else None,
-        "bler": float(bler) if bler is not None else None,
-        "evm_pct": float(evm) if evm is not None else None,
-    }
+def _kpi_evidence(rep: dict[str, Any]) -> dict[str, tuple[str, Any]]:
+    evidence: dict[str, tuple[str, Any]] = {}
+    def add_rigor(key: str, item: Any) -> None:
+        if not isinstance(item, dict):
+            raise TypeError(f"Invalid rigor evidence for {key}.")
+        name = item.get("primary_metric_name", "")
+        if not isinstance(name, str):
+            raise TypeError(f"Invalid primary metric name for {key}.")
+        evidence[key] = (name, (item.get("seed_stats") or {}).get("mean"))
+
+    if rep.get("composed_rigor") is not None:
+        add_rigor("composed", rep["composed_rigor"])
+    for block, item in (rep.get("rigor_reports") or {}).items():
+        add_rigor(f"block:{block}", item)
+    phy = rep.get("phy_validation")
+    if phy is not None and phy.get("phy_applicable") is not False:
+        for key in ("coded_bler", "evm_pct"):
+            evidence[key] = (key, phy.get(key))
+    harq = rep.get("harq_amc")
+    if harq is not None:
+        evidence["residual_bler"] = ("residual_bler", harq.get("residual_bler"))
+    return evidence
 
 
 def compare_wce_verdicts(
@@ -253,31 +288,48 @@ def compare_wce_verdicts(
         base = baseline_or_path.to_dict() if hasattr(baseline_or_path, "to_dict") else dict(baseline_or_path)
     cur = current_report.to_dict() if hasattr(current_report, "to_dict") else dict(current_report)
 
-    b_kpi = _extract_summary_kpis(base)
-    c_kpi = _extract_summary_kpis(cur)
+    if not all(math.isfinite(v) and v >= 0 for v in (max_se_drop_pct, max_bler_increase, max_evm_increase_pct)):
+        raise ValueError("Regression tolerances must be finite and nonnegative.")
     regressions: list[str] = []
+    try:
+        b_values, c_values = _kpi_evidence(base), _kpi_evidence(cur)
+    except (TypeError, AttributeError, ValueError) as exc:
+        return {"passed": False, "baseline": {}, "current": {}, "regressions": [f"invalid_evidence:{exc}"]}
+    if not b_values:
+        regressions.append("empty_baseline_evidence")
+    for key in sorted(b_values.keys() | c_values.keys()):
+        old_name, old = b_values.get(key, ("", None))
+        name, new = c_values.get(key, ("", None))
+        pair = (old, new) if key in b_values else (new,)
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in pair):
+            regressions.append(f"missing_or_nonfinite:{key}")
+            continue
+        if key in ("coded_bler", "residual_bler") and any(not 0 <= v <= 1 for v in pair):
+            regressions.append(f"invalid_bler:{key}")
+            continue
+        if key not in b_values:
+            continue
+        if old_name != name:
+            regressions.append(f"metric_identity_changed:{key}")
+        elif key in ("coded_bler", "residual_bler"):
+            if new - old > max_bler_increase:
+                regressions.append(f"regression:bler_increase:{key}")
+        elif key == "evm_pct":
+            if min(old, new) < 0 or new - old > max_evm_increase_pct:
+                regressions.append("regression:evm_increase_or_invalid")
+        else:
+            lower_is_better = "improvement" not in name and any(term in name for term in ("nmse", "rmse", "error", "outage", "crb"))
+            degradation = new - old if lower_is_better else old - new
+            if degradation > abs(old) * max_se_drop_pct / 100.0:
+                regressions.append(f"regression:metric_drop:{key}({old}->{new})")
+    def summary(values: dict[str, tuple[str, Any]]) -> dict[str, Any]:
+        means = [value for key, (_, value) in values.items() if key == "composed" or key.startswith("block:")]
+        return {"mean_metric": next(iter(means), None),
+                "bler": values.get("residual_bler", values.get("coded_bler", ("", None)))[1],
+                "evm_pct": values.get("evm_pct", ("", None))[1]}
 
-    if b_kpi["mean_metric"] is not None and c_kpi["mean_metric"] is not None and abs(b_kpi["mean_metric"]) > 1e-9:
-        drop_pct = ((b_kpi["mean_metric"] - c_kpi["mean_metric"]) / abs(b_kpi["mean_metric"])) * 100.0
-        if drop_pct > float(max_se_drop_pct):
-            regressions.append(f"regression:metric_drop({drop_pct:.2f}%>{float(max_se_drop_pct):.2f}%)")
-
-    if b_kpi["bler"] is not None and c_kpi["bler"] is not None:
-        bler_delta = c_kpi["bler"] - b_kpi["bler"]
-        if bler_delta > float(max_bler_increase):
-            regressions.append(f"regression:bler_increase({bler_delta:+.4f}>{float(max_bler_increase):.4f})")
-
-    if b_kpi["evm_pct"] is not None and c_kpi["evm_pct"] is not None:
-        evm_delta = c_kpi["evm_pct"] - b_kpi["evm_pct"]
-        if evm_delta > float(max_evm_increase_pct):
-            regressions.append(f"regression:evm_increase({evm_delta:+.2f}%>{float(max_evm_increase_pct):.2f}%)")
-
-    return {
-        "passed": len(regressions) == 0,
-        "baseline": b_kpi,
-        "current": c_kpi,
-        "regressions": regressions,
-    }
+    return {"passed": not regressions, "baseline": summary(b_values), "current": summary(c_values),
+            "regressions": regressions}
 
 
 __all__ = [

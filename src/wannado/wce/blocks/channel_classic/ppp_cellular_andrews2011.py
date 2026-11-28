@@ -96,6 +96,9 @@ def provision_ppp_stochastic_geo(config: PPPCellularConfig | None = None, **over
             rng=rng,
         )
         bs_counts.append(bs_xyz.shape[0])
+        if bs_xyz.shape[0] == 0:
+            sinrs_lin.append(0.0)
+            continue
         dists = np.linalg.norm(bs_xyz[:, :2], axis=-1)
         order = np.argsort(dists)
         dists = dists[order]

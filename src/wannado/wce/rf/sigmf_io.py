@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,11 @@ def write_sigmf_recording(
     arr = iq.detach().cpu().numpy() if isinstance(iq, torch.Tensor) else np.asarray(iq)
     flat = np.asarray(arr, dtype=np.complex128 if datatype == "cf64_le" else np.complex64).reshape(-1)
     num_samples = int(flat.size)
+    if not (math.isfinite(sample_rate_hz) and sample_rate_hz > 0 and math.isfinite(center_freq_hz)):
+        raise ValueError("Expected a positive finite sample rate and finite center frequency.")
+    if not np.isfinite(flat).all():
+        raise ValueError("SigMF samples must be finite.")
+    iq_scale = 1 / 32768.0
 
     if datatype == "cf32_le":
         interleaved = np.empty(2 * num_samples, dtype="<f4")
@@ -79,14 +85,15 @@ def write_sigmf_recording(
         raw_bytes = interleaved64.tobytes()
     else:
         max_abs = max(float(np.max(np.abs([flat.real, flat.imag]))) if num_samples > 0 else 1.0, 1e-12)
-        scale = 32767.0 / max_abs if max_abs > 1.0 else 32767.0
+        if max_abs > 1.0:
+            iq_scale = max_abs / 32767.0
+        scale = 1.0 / iq_scale
         interleaved16 = np.empty(2 * num_samples, dtype="<i2")
         interleaved16[0::2] = np.clip(np.round(flat.real * scale), -32768, 32767).astype("<i2")
         interleaved16[1::2] = np.clip(np.round(flat.imag * scale), -32768, 32767).astype("<i2")
         raw_bytes = interleaved16.tobytes()
 
     sha512_hex = hashlib.sha512(raw_bytes).hexdigest()
-    data_path.write_bytes(raw_bytes)
 
     glob: dict[str, Any] = {
         "core:datatype": datatype,
@@ -94,13 +101,26 @@ def write_sigmf_recording(
         "core:version": "1.2.0",
         "core:author": author,
         "core:sha512": sha512_hex,
-        "core:num_samples": num_samples,
+
     }
     if description:
         glob["core:description"] = description
     if extra_global:
-        for k, v in extra_global.items():
-            glob[k] = v
+        if (glob.keys() | {"core:num_samples", "wannado:iq_units_per_count"}) & extra_global.keys():
+            raise ValueError("Extra metadata conflicts with generated SigMF fields.")
+        glob.update(extra_global)
+    if datatype == "ci16_le":
+        # Quantitative readers need the exact digital amplitude represented by one count.
+        glob["wannado:iq_units_per_count"] = iq_scale
+        extensions = list(glob.get("core:extensions", []))
+        supplied = [e for e in extensions if isinstance(e, dict) and e.get("name") == "wannado"]
+        if supplied:
+            if (len(supplied) != 1 or set(supplied[0]) != {"name", "version", "optional"}
+                    or supplied[0].get("version") != "1.0.0" or type(supplied[0].get("optional")) is not bool):
+                raise ValueError("Conflicting wannado extension declaration for ci16 IQ scaling.")
+        else:
+            extensions.append({"name": "wannado", "version": "1.0.0", "optional": True})
+        glob["core:extensions"] = extensions
 
     meta_doc: dict[str, Any] = {
         "global": glob,
@@ -112,7 +132,9 @@ def write_sigmf_recording(
         ],
         "annotations": list(annotations) if annotations else [],
     }
-    meta_path.write_text(json.dumps(meta_doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    encoded_meta = json.dumps(meta_doc, indent=2, ensure_ascii=False, allow_nan=False)
+    data_path.write_bytes(raw_bytes)
+    meta_path.write_text(encoded_meta, encoding="utf-8")
     return meta_path, data_path
 
 
@@ -122,7 +144,7 @@ def read_sigmf_recording(
     verify_sha512: bool = True,
     max_samples: int | None = None,
 ) -> tuple[torch.Tensor, SigMFMetadata]:
-    """Load a SigMF ``.sigmf-meta`` + ``.sigmf-data`` recording into ``torch.complex64`` with integrity validation."""
+    """Load a SigMF ``.sigmf-meta`` + ``.sigmf-data`` recording with integrity validation, preserving floating-point precision."""
     meta_path, data_path = _resolve_sigmf_paths(path)
     if not meta_path.is_file():
         raise FileNotFoundError(f"SigMF metadata file not found: {meta_path}")
@@ -130,30 +152,68 @@ def read_sigmf_recording(
         raise FileNotFoundError(f"SigMF data file not found: {data_path}")
 
     doc = json.loads(meta_path.read_text(encoding="utf-8"))
-    glob = dict(doc.get("global") or {})
+    return _decode_sigmf_recording(doc, data_path.read_bytes(), data_path, verify_sha512=verify_sha512, max_samples=max_samples)
+
+
+def _decode_sigmf_recording(
+    doc: dict[str, Any],
+    raw_bytes: bytes,
+    data_path: Path,
+    *,
+    verify_sha512: bool = True,
+    max_samples: int | None = None,
+) -> tuple[torch.Tensor, SigMFMetadata]:
+    """Decode one snapshot so downstream evidence hashes identify the measured bytes."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("global"), dict):
+        raise TypeError("SigMF metadata must contain a global object.")
+    glob = doc["global"]
+    if "core:datatype" not in glob:
+        raise ValueError("Missing required SigMF core:datatype.")
     captures = list(doc.get("captures") or [])
     annotations = list(doc.get("annotations") or [])
 
-    datatype = str(glob.get("core:datatype", "cf32_le"))
+    version = glob.get("core:version")
+    if not isinstance(version, str) or re.fullmatch(r"1\.\d+\.\d+", version) is None:
+        raise ValueError("Expected SigMF recording version 1.x.y.")
+    if glob.get("core:num_channels", 1) != 1 or glob.get("core:trailing_bytes", 0) != 0:
+        raise ValueError("Expected a single-channel SigMF dataset without trailing bytes.")
+    datatype = str(glob["core:datatype"])
+    if not all(isinstance(entry, dict) for entry in captures + annotations):
+        raise ValueError("SigMF captures and annotations must contain objects.")
+    for capture in captures:
+        if capture.get("core:header_bytes", 0) != 0 or not math.isfinite(float(capture.get("core:frequency", 0))):
+            raise ValueError("Unsupported capture header or nonfinite tuning frequency.")
+    sample_rate = float(glob.get("core:sample_rate", 30.72e6))
+    if not math.isfinite(sample_rate) or sample_rate <= 0:
+        raise ValueError("SigMF sample rate must be finite and positive.")
     expected_sha = str(glob.get("core:sha512", ""))
-    raw_bytes = data_path.read_bytes()
 
     if verify_sha512 and expected_sha:
         actual_sha = hashlib.sha512(raw_bytes).hexdigest()
-        if actual_sha != expected_sha:
+        if actual_sha != expected_sha.lower():
             raise ValueError(
                 f"SigMF SHA-512 integrity mismatch for {data_path.name}: "
                 f"expected={expected_sha[:16]}..., actual={actual_sha[:16]}..."
             )
 
+    sample_bytes = {"cf32_le": 8, "cf64_le": 16, "ci16_le": 4}.get(datatype)
+    if sample_bytes is None or len(raw_bytes) % sample_bytes:
+        raise ValueError(f"Unsupported datatype or incomplete IQ sample for {datatype}.")
+    actual_count = len(raw_bytes) // sample_bytes
+    if "core:num_samples" in glob and glob["core:num_samples"] != actual_count:
+        raise ValueError("SigMF declared sample count differs from dataset length.")
+    iq_np: np.ndarray
     if datatype == "cf32_le":
         arr = np.frombuffer(raw_bytes, dtype="<f4")
         iq_np = (arr[0::2] + 1j * arr[1::2]).astype(np.complex64)
     elif datatype == "cf64_le":
         arr64 = np.frombuffer(raw_bytes, dtype="<f8")
-        iq_np = (arr64[0::2] + 1j * arr64[1::2]).astype(np.complex64)
+        iq_np = arr64[0::2] + 1j * arr64[1::2]
     elif datatype == "ci16_le":
-        arr16 = np.frombuffer(raw_bytes, dtype="<i2").astype(np.float32) / 32768.0
+        iq_scale = float(glob.get("wannado:iq_units_per_count", 1 / 32768.0))
+        if not math.isfinite(iq_scale) or iq_scale <= 0:
+            raise ValueError("SigMF ci16 scale must be positive and finite.")
+        arr16 = np.frombuffer(raw_bytes, dtype="<i2").astype(np.float32) * iq_scale
         iq_np = (arr16[0::2] + 1j * arr16[1::2]).astype(np.complex64)
     else:
         raise ValueError(f"Unsupported SigMF core:datatype '{datatype}'.")
@@ -165,7 +225,7 @@ def read_sigmf_recording(
     known_keys = {"core:datatype", "core:sample_rate", "core:author", "core:description", "core:sha512", "core:num_samples"}
     meta = SigMFMetadata(
         datatype=datatype,
-        sample_rate_hz=float(glob.get("core:sample_rate", 30.72e6)),
+        sample_rate_hz=sample_rate,
         center_freq_hz=center_freq,
         description=str(glob.get("core:description", "")),
         author=str(glob.get("core:author", "")),

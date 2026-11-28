@@ -2,6 +2,20 @@
 
 All notable changes to `wannado-wce` will be documented in this file.
 
+## [1.4.0] - 2026-11-28
+
+### Added
+- **Expert PyTorch MIMO Channel Studies & Authenticated Study Packets (`audit/expert_channel.py`, `workspace/expert_study.py`, `reporter/study_packet.py`, `reporter/study_inputs.py`, `cli_study.py`, `docs/expert-studies.md`)**:
+  - Added `wannado-wce study` to audit custom PyTorch MIMO channels (plus a built-in `--example` fixture) for gradient health, power normalization, and reference calibration, producing a self-contained `review.html` and verifiable study packet binding controlled local companion assets (`--asset NAME=PATH`) and runtime fingerprints.
+  - Added `wannado-wce study-verify` and `wannado-wce study-compare` for offline HMAC-authenticated packet verification and matched seed-by-seed comparison across candidate channel implementations.
+- **External SigMF Capture Comparison (`rf/sigmf_compare.py`, `rf/sigmf_io.py`, `cli_study.py`)**:
+  - Added `wannado-wce capture-check` to verify and compare pairs of external SigMF IQ recordings with strict SHA-512 integrity, spectral/PSD, PAPR, and amplitude statistics.
+
+### Fixed
+- **Physical Channel Dynamics, Causal PHY & Verification Evidence Rigor (`standards/`, `blocks/`, `phy/`, `rf/`, `workspace/`, `audit/`, `reporter/`)**:
+  - Tightened 3GPP TR 38.901 3D dual-pol CDL wideband Doppler, frequency-domain, motion/shadowing, and Rician temporal correlation contracts.
+  - Hardened causal link-level OFDM-MIMO PHY, NR coding/AMC, RF impairment chain, O-RAN KPM telemetry, and `RigorAuditor 2.0` / dossier verification to reject missing or unexecuted verification evidence.
+
 ## [1.3.0] - 2026-11-20
 
 ### Added

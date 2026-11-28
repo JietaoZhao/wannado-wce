@@ -75,8 +75,8 @@ def provision_pls_covert_antijamming(config: WirelessSecurityConfig | None = Non
     h_eve = complex_normal((cfg.batch_size,), variance=1.0, device=dev)
     snr_b = float(db_to_linear(cfg.bob_snr_db)) * h_bob.abs().pow(2)
     snr_e = float(db_to_linear(cfg.eve_snr_db)) * h_eve.abs().pow(2)
-    c_bob = torch.log2(1.0 + snr_b)
-    c_eve = torch.log2(1.0 + snr_e)
+    c_bob = torch.log1p(snr_b) / math.log(2.0)
+    c_eve = torch.log1p(snr_e) / math.log(2.0)
     c_sec = torch.clamp(c_bob - c_eve, min=0.0)
 
     # Bash et al. (2013) covert communication Pinsker upper bound on warden detection accuracy

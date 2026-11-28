@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from numbers import Integral, Real
 from typing import Any
 
 from wannado.wce.core.types import ParamProvenance
@@ -468,30 +470,46 @@ class SpecAuditReport:
         return {"ok": self.ok, "warnings": self.warnings, "errors": self.errors, "recommendations": self.recommendations}
 
 
+def radio_parameter_errors(spec: WCESpec) -> list[str]:
+    errors: list[str] = []
+    counts = {"num_tx": 1, "num_rx": 1, "numerology_mu": 0, "num_ris_elements": 0, "ris_phase_bits": 0}
+    for key, lower in counts.items():
+        value = getattr(spec, key)
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < lower:
+            errors.append(f"{key} must be an integer >= {lower}.")
+    if spec.numerology_mu not in (0, 1, 2, 3, 4):
+        errors.append("Unsupported NR numerology.")
+    positive = {"carrier_fc_ghz", "bandwidth_hz", "min_tx_rx_distance_m", "aperture_m", "slot_duration_ms"}
+    for key in sorted(positive | {"tx_power_dbm", "noise_figure_db", "max_speed_mps", "uav_altitude_m",
+                                  "ntn_orbit_altitude_km", "ntn_elevation_deg"}):
+        v = getattr(spec, key)
+        if isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v):
+            errors.append(f"{key} must be finite.")
+        elif key in positive and v <= 0:
+            errors.append(f"{key} must be positive.")
+        elif key == "max_speed_mps" and v < 0:
+            errors.append("max_speed_mps cannot be negative.")
+    return errors
+
+
 def audit_wce_spec(spec: WCESpec) -> SpecAuditReport:
     """Validate Stage 0 physical & standards consistency of a WCESpec before provisioning."""
     errors: list[str] = []
     warnings: list[str] = []
     recs: list[str] = []
 
-    if spec.carrier_fc_ghz <= 0.0:
-        errors.append("carrier_fc_ghz must be strictly positive.")
-    if spec.bandwidth_hz <= 0.0:
-        errors.append("bandwidth_hz must be strictly positive.")
-    if spec.min_tx_rx_distance_m <= 0.0:
-        errors.append("min_tx_rx_distance_m must be strictly positive (> 0 m).")
-    if spec.num_tx < 1 or spec.num_rx < 1:
-        errors.append(f"num_tx ({spec.num_tx}) and num_rx ({spec.num_rx}) must both be >= 1.")
-    if spec.numerology_mu not in (0, 1, 2, 3, 4):
-        errors.append(f"numerology_mu must be in {{0, 1, 2, 3, 4}}, got {spec.numerology_mu}.")
-    if spec.noise_figure_db < 0.0:
+    errors.extend(radio_parameter_errors(spec))
+    if isinstance(spec.noise_figure_db, Real) and spec.noise_figure_db < 0.0:
         warnings.append(f"noise_figure_db={spec.noise_figure_db} dB < 0 is non-physical for passive receivers.")
-    if spec.tx_power_dbm < -30.0 or (spec.tx_power_dbm > 80.0 and "ntn_leo_satellite" not in spec.blocks_selected):
+    if isinstance(spec.tx_power_dbm, Real) and (spec.tx_power_dbm < -30.0 or (spec.tx_power_dbm > 80.0 and "ntn_leo_satellite" not in spec.blocks_selected)):
         warnings.append(f"Extreme tx_power_dbm={spec.tx_power_dbm} dBm for terrestrial deployment; verify units (dBm vs dBW).")
     if not spec.blocks_selected:
         errors.append("blocks_selected cannot be empty.")
     if not spec.parameter_provenance:
         warnings.append("No parameter_provenance entries recorded; add authority citations for every knob.")
+
+    if errors:
+        return SpecAuditReport(ok=False, errors=errors, warnings=warnings, recommendations=recs)
 
     # TR 38.901 frequency range guard [0.5, 100] GHz
     if "tr38901_uma_umi_rma" in spec.blocks_selected and not (0.5 <= spec.carrier_fc_ghz <= 100.0):

@@ -11,6 +11,7 @@ from pathlib import Path
 from wannado.wce.agent_kit import install_agent_kit
 from wannado.wce.audit import preflight_wce, verify_wce_target
 from wannado.wce.catalog.build_catalog import build_registry_json, query_catalog
+from wannado.wce.cli_study import add_study_commands, run_study_command
 from wannado.wce.copilot import (
     build_arsenal_showcase,
     build_interactive_brief,
@@ -45,6 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    add_study_commands(sub)
     p_inspect = sub.add_parser("inspect", help="Scan project, surface wireless clues, arsenal, goal dialog, and JIT plan.")
     p_inspect.add_argument("project_dir", nargs="?", default=".")
     p_inspect.add_argument("--query", default=None, help="Optional one-sentence research topic override.")
@@ -166,6 +168,9 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command in {"study", "study-verify", "study-compare", "capture-check"}:
+        return run_study_command(args)
 
     if args.command == "inspect":
         scan = scan_project(args.project_dir)
@@ -313,8 +318,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     updates[k] = float(raw_v) if ("." in raw_v or "e" in raw_v.lower()) else int(raw_v)
                 except ValueError:
                     updates[k] = raw_v
-        diff_rep = update_wce_spec_with_diff(spec, updates)
-        if args.save:
+        if not updates or any("=" not in item for item in args.kv_sets):
+            parser.error("diff-spec requires a recognized edit or --set key=value.")
+        try:
+            diff_rep = update_wce_spec_with_diff(spec, updates)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.save and diff_rep.audit_ok:
             diff_rep.updated_spec.save(args.spec)
         if args.as_json:
             print(json.dumps(diff_rep.to_dict(), indent=2, ensure_ascii=False))
@@ -327,11 +337,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         readiness = check_tool_platform_readiness(args.tool_id, deepmimo_scenario=args.scenario)
         written_files: dict[str, str] = {}
         verify_res: dict[str, object] | None = None
-        if args.write_dir or args.verify:
+        if args.write_dir or args.verify or args.require_live:
             target = Path(args.write_dir) if args.write_dir else Path("./wce_lab/adapters")
             bundle = write_jit_adapter_bundle(args.tool_id, dest_dir=target, overwrite=True)
             written_files = {k: str(v) for k, v in bundle.items()}
-            if args.verify and "adapter_py" in bundle:
+            if (args.verify or args.require_live) and "adapter_py" in bundle:
                 verify_res = verify_jit_adapter_file(bundle["adapter_py"], require_live=args.require_live)
         payload = {"readiness": readiness, "written_files": written_files, "verification": verify_res}
         if args.as_json:

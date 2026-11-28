@@ -49,11 +49,6 @@ def _as_complex(x: torch.Tensor) -> torch.Tensor:
     return torch.complex(x.to(torch.float32), torch.zeros_like(x, dtype=torch.float32))
 
 
-def _safe_mag(x: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
-    """Autograd-safe complex magnitude avoiding zero-amplitude square-root NaN gradients."""
-    return torch.sqrt(x.real.pow(2) + x.imag.pow(2) + eps)
-
-
 def apply_rapp_pa(
     x: torch.Tensor,
     *,
@@ -68,17 +63,20 @@ def apply_rapp_pa(
     detached per-sample RMS amplitude along the last dimension so small-signal unity gain holds for large IBO.
     """
     xc = _as_complex(x)
-    p = max(0.5, float(smoothness_p))
-    mag = _safe_mag(xc)
-    rms = torch.sqrt(torch.mean((xc.real.pow(2) + xc.imag.pow(2)).detach(), dim=-1, keepdim=True).clamp(min=1e-12))
+    if not all(math.isfinite(v) for v in (ibo_db, smoothness_p, phase_alpha, phase_beta)) or smoothness_p <= 0 or phase_beta < 0:
+        raise ValueError("Expected finite PA parameters, positive smoothness and nonnegative phase curvature.")
+    p = float(smoothness_p)
+    mag = xc.abs()
+    rms = torch.sqrt(torch.mean(mag.detach().square(), dim=-1, keepdim=True))
     a_sat = rms * (10.0 ** (float(ibo_db) / 20.0))
-    r_norm = (mag / a_sat.clamp(min=1e-9)).clamp(max=1e4)
-    am_gain = torch.pow(1.0 + torch.pow(r_norm, 2.0 * p), -0.5 / p)
+    r_norm = mag / torch.where(a_sat > 0, a_sat, torch.ones_like(a_sat))
+    log_r = torch.log(r_norm.clamp_min(torch.finfo(mag.dtype).tiny))
+    am_gain = torch.exp(-torch.nn.functional.softplus(2.0 * p * log_r) / (2.0 * p))
     y = xc * am_gain.to(xc.real.dtype)
 
     if abs(float(phase_alpha)) > 1e-9:
         r2 = r_norm.pow(2)
-        phi = float(phase_alpha) * r2 / (1.0 + max(1e-6, float(phase_beta)) * r2)
+        phi = float(phase_alpha) * r2 / (1.0 + float(phase_beta) * r2)
         y = y * torch.complex(torch.cos(phi), torch.sin(phi)).to(xc.dtype)
     return y
 
@@ -91,22 +89,20 @@ def apply_phase_noise(
     sample_rate_hz: float = 30.72e6,
     seed: int | None = None,
 ) -> torch.Tensor:
-    """Apply Wiener free-running oscillator + white phase noise along the last sample axis."""
+    """Apply Wiener free-running oscillator phase noise along the last sample axis."""
     xc = _as_complex(x)
-    fs = max(float(sample_rate_hz), 1.0)
+    if not math.isfinite(sample_rate_hz) or sample_rate_hz <= 0:
+        raise ValueError("Sample rate must be positive and finite.")
+    fs = float(sample_rate_hz)
     l_lin = 10.0 ** (float(phase_noise_dbc_hz) / 10.0)
     # 3 dB Lorentzian oscillator linewidth Delta_f = 2*pi * f_off^2 * 10^(L/10)
     linewidth_hz = 2.0 * math.pi * (float(freq_offset_hz) ** 2) * l_lin
     sigma_rw = math.sqrt(max(2.0 * math.pi * linewidth_hz / fs, 0.0))
-    # Integrated DSB white thermal floor variance over Nyquist bandwidth fs
-    sigma_white = math.sqrt(max(fs * l_lin, 0.0))
 
     gen = make_torch_generator(seed, xc.device) if seed is not None else None
     noise_rw = torch.randn(xc.shape, device=xc.device, dtype=xc.real.dtype, generator=gen) * sigma_rw
     noise_rw[..., 0] = 0.0
     phi = torch.cumsum(noise_rw, dim=-1)
-    if sigma_white > 0.0:
-        phi = phi + torch.randn(xc.shape, device=xc.device, dtype=xc.real.dtype, generator=gen) * sigma_white
     rot = torch.complex(torch.cos(phi), torch.sin(phi)).to(xc.dtype)
     return xc * rot
 
@@ -121,7 +117,9 @@ def apply_cfo(
     xc = _as_complex(x)
     if abs(float(cfo_hz)) <= 0.0:
         return xc
-    fs = max(float(sample_rate_hz), 1.0)
+    if not math.isfinite(sample_rate_hz) or sample_rate_hz <= 0:
+        raise ValueError("Sample rate must be positive and finite.")
+    fs = float(sample_rate_hz)
     n_idx = torch.arange(xc.shape[-1], device=xc.device, dtype=xc.real.dtype)
     shape = (1,) * (xc.ndim - 1) + (xc.shape[-1],)
     angle = (2.0 * math.pi * float(cfo_hz) / fs) * n_idx.view(shape)
@@ -160,7 +158,9 @@ def apply_adc_quantization(
 ) -> torch.Tensor:
     """Uniform mid-rise I/Q ADC quantizer using Straight-Through Estimator (STE) for finite autograd."""
     xc = _as_complex(x)
-    bits = max(1, min(16, int(num_bits)))
+    if not math.isfinite(clip_sigma) or clip_sigma <= 0 or not 1 <= num_bits <= 16 or int(num_bits) != num_bits:
+        raise ValueError("Expected positive finite ADC clipping scale and 1 to 16 quantizer bits.")
+    bits = int(num_bits)
     levels = float(1 << bits)
     sigma_rail = torch.sqrt(
         0.5 * torch.mean((xc.real.pow(2) + xc.imag.pow(2)).detach(), dim=-1, keepdim=True).clamp(min=1e-12)
@@ -268,7 +268,7 @@ class RFImpairmentChain(nn.Module):
         den = torch.sum(xc.real.pow(2) + xc.imag.pow(2), dim=-1, keepdim=True).clamp(min=1e-12)
         g_fit = num / den
         err_pow = torch.mean((yi - g_fit * xc).abs().pow(2)).item()
-        ref_pow = max(float(torch.mean(xc.abs().pow(2)).item()), 1e-12)
+        ref_pow = max(float(torch.mean((g_fit * xc).abs().pow(2)).item()), torch.finfo(xc.real.dtype).tiny)
         evm_pct = 100.0 * math.sqrt(max(err_pow / ref_pow, 0.0))
 
         # Analytical IQ Image Rejection Ratio (IRR) in dB

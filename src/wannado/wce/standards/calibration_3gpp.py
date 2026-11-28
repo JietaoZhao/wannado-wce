@@ -68,6 +68,8 @@ def run_3gpp_calibration_suite(*, seed: int = 42, num_links: int = 512) -> Calib
     from wannado.wce.blocks.channel_3gpp.tr38901_cdl_tdl import provision_tr38901_cdl_tdl
     from wannado.wce.blocks.channel_3gpp.tr38901_macro_micro import provision_tr38901_uma_umi_rma
 
+    if num_links <= 0:
+        raise ValueError("num_links must be positive for CDF calibration.")
     t0 = time.perf_counter()
     results: list[CalibrationCheckResult] = []
 
@@ -82,8 +84,10 @@ def run_3gpp_calibration_suite(*, seed: int = 42, num_links: int = 512) -> Calib
         seed=seed,
     )
     pl_uma = r_uma.tensors["pathloss_db"].detach().cpu().numpy()
-    med_pl = float(np.median(pl_uma))
-    p5_pl, p95_pl = float(np.percentile(pl_uma, 5.0)), float(np.percentile(pl_uma, 95.0))
+    if pl_uma.size == num_links and np.isfinite(pl_uma).all():
+        p5_pl, med_pl, p95_pl = map(float, np.percentile(pl_uma, [5, 50, 95]))
+    else:
+        p5_pl = med_pl = p95_pl = float("nan")
     ok1 = (
         (85.0 <= med_pl <= 128.0)
         and (p95_pl > p5_pl + 5.0)
@@ -134,10 +138,11 @@ def run_3gpp_calibration_suite(*, seed: int = 42, num_links: int = 512) -> Calib
         )
     )
 
-    # 4. TR 38.901 Clause 7.7.1 CDL-C Empirical RMS Delay Spread vs Scaled DS_ns
+    # 4. CDL-C tabulated delay spread and empirical ensemble power. Individual
+    # subcarriers, slots and antenna entries within a link are correlated.
     r_cdl = provision_tr38901_cdl_tdl(
         profile="CDL-C",
-        batch_size=8,
+        batch_size=512,
         num_tx=4,
         num_rx=2,
         num_subcarriers=32,
@@ -155,7 +160,7 @@ def run_3gpp_calibration_suite(*, seed: int = 42, num_links: int = 512) -> Calib
             measured_value=emp_ds,
             expected_range=(85.0, 125.0),
             passed=ok4,
-            detail=f"RMS DS={emp_ds:.2f} ns (target ~100 ns), E[|H|^2]={p_cdl:.3f}",
+            detail=f"Tabulated RMS DS={emp_ds:.2f} ns (target ~100 ns), mean power across 512 links={p_cdl:.3f}",
         )
     )
 

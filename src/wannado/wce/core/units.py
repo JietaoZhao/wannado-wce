@@ -48,8 +48,10 @@ def thermal_noise_power_watt(
     temp_k: float = DEFAULT_TEMP_K,
 ) -> float:
     """Compute thermal noise power N = k_B * T * B * NF_linear in Watts."""
-    if bandwidth_hz <= 0.0:
+    if not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0.0:
         raise ValueError(f"bandwidth_hz must be > 0, got {bandwidth_hz}.")
+    if not math.isfinite(temp_k) or temp_k < 0 or not math.isfinite(noise_figure_db):
+        raise ValueError("Physical temperature must be finite and nonnegative, and noise figure must be finite.")
     nf_lin = float(db_to_linear(noise_figure_db))
     return float(BOLTZMANN_K_J_PER_K * temp_k * float(bandwidth_hz) * nf_lin)
 
@@ -66,13 +68,15 @@ def thermal_noise_power_dbm(
 
 def wavelength_m(fc_hz: float) -> float:
     """Carrier wavelength lambda = c / f_c in meters."""
-    if fc_hz <= 0.0:
+    if not math.isfinite(fc_hz) or fc_hz <= 0.0:
         raise ValueError(f"fc_hz must be > 0, got {fc_hz}.")
     return float(SPEED_OF_LIGHT_MPS / float(fc_hz))
 
 
 def rayleigh_distance_m(aperture_m: float, fc_hz: float) -> float:
     """Classical Fraunhofer/Rayleigh far-field boundary Z_R = 2 * D^2 / lambda."""
+    if not math.isfinite(aperture_m) or aperture_m < 0:
+        raise ValueError("Array aperture must be finite and nonnegative.")
     lam = wavelength_m(fc_hz)
     return float(2.0 * (float(aperture_m) ** 2) / lam)
 
@@ -109,8 +113,11 @@ def qfuncinv(p: float | np.ndarray) -> float | np.ndarray:
 
 def normalize_channel_power(h: torch.Tensor, *, target_power_per_entry: float = 1.0) -> torch.Tensor:
     """Normalize complex channel tensor so mean(|h|^2) equals target_power_per_entry."""
-    cur = float(torch.mean(h.abs().pow(2)).item())
-    if cur <= 1e-18:
-        return h
-    scale = math.sqrt(target_power_per_entry / cur)
-    return h * scale
+    if not math.isfinite(target_power_per_entry) or target_power_per_entry < 0:
+        raise ValueError("target_power_per_entry must be finite and nonnegative.")
+    if not h.numel():
+        raise ValueError("Cannot normalize an empty channel.")
+    peak = h.abs().amax()
+    scaled = h / torch.where(peak > 0, peak, torch.ones_like(peak))
+    power = scaled.abs().square().mean()
+    return scaled * (math.sqrt(target_power_per_entry) / torch.where(power > 0, power, torch.ones_like(power)).sqrt())

@@ -115,8 +115,8 @@ def provision_rician_los(config: RicianConfig | None = None, **overrides: Any) -
     h_los = torch.complex(torch.cos(los_phase), torch.sin(los_phase)).expand(cfg.batch_size, -1, -1)
 
     # Temporally correlated AR(1) complex Gaussian NLoS component normalized to CN(0, 1)
-    rho = max(0.0, min(0.999, float(torch.special.bessel_j0(torch.tensor(2.0 * math.pi * fd * dt)).item())))
-    innov_std = math.sqrt(max(1e-8, 1.0 - rho * rho))
+    rho = max(-1.0, min(1.0, float(torch.special.bessel_j0(torch.tensor(2.0 * math.pi * fd * dt)).item())))
+    innov_std = math.sqrt(max(0.0, 1.0 - rho * rho))
     h_nlos_list = [complex_normal((cfg.batch_size, cfg.num_antennas), variance=1.0, device=dev)]
     for _ in range(1, cfg.num_steps):
         w = complex_normal((cfg.batch_size, cfg.num_antennas), variance=1.0, device=dev)

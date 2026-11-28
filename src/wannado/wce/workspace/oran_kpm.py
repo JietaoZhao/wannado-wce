@@ -46,7 +46,12 @@ def _estimate_bler_from_margin(sinr_db: float, min_sinr_db: float) -> float:
 
 
 class ORANKPMTelemetryAdapter:
-    """Expose any ``ComposedWirelessEnv`` as an O-RAN WG3 E2SM-KPM v3.0 telemetry + E2SM-RC control testbed."""
+    """Slot-level KPM simulation with one DRB per UE and integer PRB scheduling.
+
+    UE throughput uses kbit/s on backlogged slots and the cell counter reports
+    delivered Mbit/s. Queue-drain delay, reference power, CQI and BLER are
+    model proxies; the simulator has no per-SDU timers or reference-signal REs.
+    """
 
     MEAS_INFO_LIST: tuple[str, ...] = (
         "DRB.UEThpDl",
@@ -74,8 +79,9 @@ class ORANKPMTelemetryAdapter:
     def reset(self, *, seed: int | None = None) -> ORANKPMIndication:
         self._sn = 0
         self._history.clear()
-        out = self.env.reset(seed=seed)
-        return self._build_indication(out, prb_shares=None)
+        prbs = self._prb_counts(None)
+        out = self.env.reset(seed=seed, bandwidth_fractions=prbs / self.total_prbs)
+        return self._build_indication(out, prbs=prbs)
 
     def step_indication(
         self,
@@ -95,15 +101,23 @@ class ORANKPMTelemetryAdapter:
             if "per_user_power_weights" in rc_control:
                 power_weights = rc_control["per_user_power_weights"]
             if "prb_allocation" in rc_control:
-                raw_prb = np.maximum(np.asarray(rc_control["prb_allocation"], dtype=np.float64), 0.0)
-                s = float(np.sum(raw_prb))
-                prb_shares = raw_prb / max(s, 1e-12) if raw_prb.size == self.env.batch_size else None
+                raw_prb = np.asarray(rc_control["prb_allocation"], dtype=np.float64)
+                if raw_prb.shape != (self.env.batch_size,) or not np.isfinite(raw_prb).all() or (raw_prb < 0).any():
+                    raise ValueError("prb_allocation requires one finite nonnegative weight per UE.")
+                peak = float(raw_prb.max())
+                if peak:
+                    scaled = raw_prb / peak
+                    prb_shares = scaled / scaled.sum()
+                else:
+                    prb_shares = np.zeros_like(raw_prb)
             if "power_scale" in rc_control:
                 power_scale = float(rc_control["power_scale"])
             if "ris_scale" in rc_control:
                 ris_scale = float(rc_control["ris_scale"])
 
+        prbs = self._prb_counts(prb_shares)
         out = self.env.step(
+            bandwidth_fractions=prbs / self.total_prbs,
             distances_m=distances_m,
             tx_pos_3d=tx_pos_3d,
             rx_pos_3d=rx_pos_3d,
@@ -111,17 +125,29 @@ class ORANKPMTelemetryAdapter:
             power_scale=power_scale,
             ris_scale=ris_scale,
         )
-        return self._build_indication(out, prb_shares=prb_shares)
+        return self._build_indication(out, prbs=prbs)
+
+    def _prb_counts(self, prb_shares: np.ndarray | None) -> np.ndarray:
+        n_ue = self.env.batch_size
+        if prb_shares is None:
+            prb_shares = np.full(n_ue, 1.0 / float(n_ue), dtype=np.float64)
+
+        quotas = prb_shares * self.total_prbs
+        prbs = np.floor(quotas).astype(np.int64)
+        if np.any(prb_shares):
+            residual = self.total_prbs - int(prbs.sum())
+            order = np.argsort(-(quotas - prbs), kind="stable")
+            prbs[order[:residual]] += 1
+        return prbs
 
     def _build_indication(
         self,
         out: ComposedSlotOutput,
         *,
-        prb_shares: np.ndarray | None,
+        prbs: np.ndarray,
     ) -> ORANKPMIndication:
         n_ue = self.env.batch_size
-        if prb_shares is None:
-            prb_shares = np.full(n_ue, 1.0 / float(n_ue), dtype=np.float64)
+        prb_shares = prbs / self.total_prbs
 
         snr_lin = (
             self.env._last_eff_snr_lin
@@ -133,29 +159,31 @@ class ORANKPMTelemetryAdapter:
             if self.env._last_se is not None
             else np.full(n_ue, out.achievable_rate_bps_hz, dtype=np.float64)
         )
-        noise_dbm = 10.0 * math.log10(max(self.env.noise_w, 1e-30)) + 30.0
-        bw_mbps_per_hz = self.env.spec.bandwidth_hz / 1e6
 
         ue_rows: list[dict[str, Any]] = []
         prbs_used_total = 0
         bler_vals: list[float] = []
         for u in range(n_ue):
             sinr_db = 10.0 * math.log10(max(float(snr_lin[u]), 1e-12))
-            rsrp_dbm = noise_dbm + sinr_db - 10.0 * math.log10(max(float(self.total_prbs), 1.0))
+            # Uniform reference/data PSD proxy; each NR PRB has 12 subcarriers.
+            power_per_re = float(self.env._last_rx_w[u]) / (12 * self.total_prbs)
+            rsrp_dbm = 30.0 + 10.0 * math.log10(max(power_per_re, 1e-30))
             mcs = select_nr_mcs_from_sinr(sinr_db)
             cqi = _snr_to_cqi(sinr_db)
             bler = _estimate_bler_from_margin(sinr_db, float(mcs["min_sinr_db"]))
             bler_vals.append(bler)
-            prb_u = round(float(prb_shares[u]) * self.total_prbs)
+            prb_u = int(prbs[u])
             prbs_used_total += prb_u
-            thp_mbps = float(se_arr[u]) * bw_mbps_per_hz * float(prb_shares[u]) * max(0.0, 1.0 - bler)
             q_bits = float(self.env._queue_bits[u])
+            # TS 28.552 5.1.1.3.1 uses kbit/s and excludes the buffer-emptying TTI.
+            # Model one DRB per UE, with service completed inside this slot.
+            thp_kbps = float(self.env._last_served_bits[u]) / self.env.slot_sec / 1e3 if q_bits > 0 else 0.0
             cap_rate_bps = max(float(se_arr[u]) * self.env.spec.bandwidth_hz * float(prb_shares[u]), 1e3)
             delay_ms = min(1000.0, (q_bits / cap_rate_bps) * 1e3)
             ue_rows.append(
                 {
                     "ue_id": f"UE-{u:03d}",
-                    "DRB.UEThpDl": round(thp_mbps, 4),
+                    "DRB.UEThpDl": round(thp_kbps, 4),
                     "DRB.RlcSduDelayDl": round(delay_ms, 3),
                     "RRU.PrbUsedDl": prb_u,
                     "L1.RSRP": round(rsrp_dbm, 2),
@@ -174,7 +202,7 @@ class ORANKPMTelemetryAdapter:
             cell_id=self.cell_id,
             meas_info_list=self.MEAS_INFO_LIST,
             cell_metrics={
-                "DRB.CellThpDl_Mbps": round(sum(float(r["DRB.UEThpDl"]) for r in ue_rows), 4),
+                "DRB.CellThpDl_Mbps": round(float(self.env._last_served_bits.sum()) / self.env.slot_sec / 1e6, 4),
                 "RRU.PrbAvailDl": self.total_prbs,
                 "RRU.PrbUsedDl": prbs_used_total,
                 "DL.MeanBLER": round(float(np.mean(bler_vals)) if bler_vals else 0.0, 4),

@@ -23,14 +23,15 @@ _MOD_BITS: dict[str, int] = {"QPSK": 2, "16QAM": 4, "64QAM": 6, "256QAM": 8}
 def _gray_pam_levels(bits_per_axis: int) -> tuple[np.ndarray, np.ndarray]:
     """Generate Gray-coded 1D PAM amplitude levels and binary bit table (adjacent levels differ by 1 bit)."""
     m_axis = 1 << bits_per_axis
-    bit_patterns = np.zeros((m_axis, bits_per_axis), dtype=np.int64)
-    levels = np.zeros(m_axis, dtype=np.float64)
-    for idx in range(m_axis):
-        gray = idx ^ (idx >> 1)
-        for b in range(bits_per_axis):
-            bit_patterns[idx, bits_per_axis - 1 - b] = (gray >> b) & 1
-        # Map Gray-ordered index -> monotonic odd integers +(m-1), +(m-3), ..., -(m-1)
-        levels[idx] = float((m_axis - 1) - 2 * idx)
+    # Sign and nested amplitude bits follow TS 38.211 clauses 5.1.3–5.1.6.
+    bit_patterns = ((np.arange(m_axis)[:, None] >> np.arange(bits_per_axis - 1, -1, -1)) & 1)
+    levels = np.ones(m_axis, dtype=np.float64)
+    for bit in range(bits_per_axis - 1, 0, -1):
+        levels = 2 ** (bits_per_axis - bit) - (1 - 2 * bit_patterns[:, bit]) * levels
+    levels *= 1 - 2 * bit_patterns[:, 0]
+    order = np.argsort(-levels)
+    levels = levels[order]
+    bit_patterns = bit_patterns[order]
     return levels, bit_patterns
 
 
@@ -43,14 +44,14 @@ def build_qam_constellation(
     bps = _MOD_BITS[modulation]
     b_axis = bps // 2
     lvl, pam_bits = _gray_pam_levels(b_axis)
-    # Cartesian outer product I x Q with Gray ordering (I high bits, Q low bits)
+    # NR alternates I and Q bits, starting with the I sign.
     m_axis = 1 << b_axis
     symbols: list[complex] = []
     bits_rows: list[np.ndarray] = []
     for i_idx in range(m_axis):
         for q_idx in range(m_axis):
             symbols.append(complex(lvl[i_idx], lvl[q_idx]))
-            bits_rows.append(np.concatenate([pam_bits[i_idx], pam_bits[q_idx]], axis=0))
+            bits_rows.append(np.stack([pam_bits[i_idx], pam_bits[q_idx]], axis=1).reshape(-1))
     sym_t = torch.tensor(symbols, dtype=torch.complex64, device=device)
     # Normalize E[|s|^2] == 1.0 rigorously
     norm = torch.sqrt(torch.mean(sym_t.abs().pow(2))).clamp(min=1e-12)
@@ -278,14 +279,36 @@ def _extract_mimo_channel_tensor(
     else:
         raise ValueError(f"Unsupported channel tensor shape {tuple(h.shape)}; expected 2D-5D.")
 
-    # Normalize entry power to E[|H|^2] = 1.0 if unnormalized, and match requested num_blocks
+    # Provisioned links may carry large-scale losses; explicit tensors retain their supplied gains.
     mean_pow = float(torch.mean(h.abs().pow(2)).item())
-    if mean_pow > 1e-18 and (mean_pow < 0.25 or mean_pow > 4.0):
+    if isinstance(source, (ProvisionResult, WCESpec, ComposedWirelessEnv)) and mean_pow > 1e-18 and (mean_pow < 0.25 or mean_pow > 4.0):
         h = h / math.sqrt(mean_pow)
     if h.shape[0] != num_blocks:
         reps = (num_blocks + h.shape[0] - 1) // h.shape[0]
         h = h.repeat(reps, 1, 1, 1)[:num_blocks]
     return h
+
+
+def _linear_receiver(h: torch.Tensor, noise_var: float, equalizer: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the unbiased linear receive filter and unit-symbol-power post-SINR."""
+    if equalizer == "zf":
+        w = torch.linalg.pinv(h)
+    elif equalizer == "mmse":
+        # QR on [H; sqrt(N0) I] avoids squaring the channel's condition number.
+        # Use extra precision when N0 is below native precision on CPU/CUDA.
+        hw = h.to(torch.complex128) if noise_var < 1e-7 and h.device.type != "mps" else h
+        eye = torch.eye(h.shape[-1], dtype=hw.dtype, device=h.device).expand(*h.shape[:-2], -1, -1)
+        q, r = torch.linalg.qr(torch.cat((hw, math.sqrt(noise_var) * eye), dim=-2), mode="reduced")
+        w = torch.linalg.solve_triangular(r, q[..., :h.shape[-2], :].mH, upper=True).to(h.dtype)
+    else:
+        raise ValueError(f"Unsupported linear equalizer {equalizer!r}.")
+    wh = w @ h
+    gain = wh.diagonal(dim1=-2, dim2=-1)
+    interference = (wh - torch.diag_embed(gain)).abs().square().sum(-1)
+    noise = noise_var * w.abs().square().sum(-1)
+    total = interference + noise
+    post_sinr = gain.abs().square() / torch.where(total > 0, total, torch.ones_like(total))
+    return w / torch.where(gain.abs() > 0, gain, torch.ones_like(gain)).unsqueeze(-1), post_sinr
 
 
 def evaluate_link_level_phy(
@@ -388,13 +411,15 @@ def evaluate_link_level_phy(
 
     # Optional time-domain OFDM IFFT + Cyclic Prefix + tapped-delay convolution (exposes ISI when max_delay > cp_length)
     if cfg.cp_length is not None:
-        cp_len = max(0, int(cfg.cp_length))
+        cp_len = int(cfg.cp_length)
+        if not 0 <= cp_len <= n_sc:
+            raise ValueError("cp_length must lie between zero and the FFT size.")
         # Derive causal discrete-time channel impulse response from h_eff_grid via IFFT across subcarriers
         # Shift center-DC frequency grid back to standard [0..Nsc-1] DFT ordering before IFFT
         h_cir = torch.fft.ifft(torch.fft.ifftshift(h_eff_grid, dim=-1), dim=-1)  # (B, Nr, Ns, Nsc)
-        # Retain causal taps up to Nsc // 2
-        l_taps = min(n_sc, max(1, n_sc // 2))
-        h_taps = h_cir[..., :l_taps]
+        # Each DFT bin specifies the causal Nsc-point impulse response.
+        l_taps = n_sc
+        h_taps = h_cir
         if l_taps > cp_len + 1:
             # Build OFDM frequency symbols on all Nsc subcarriers (data + random previous symbol for inter-symbol interference)
             n_ofdm = (n_re_uses + len(data_idx) - 1) // len(data_idx)
@@ -513,22 +538,8 @@ def evaluate_link_level_phy(
         # Unbiased post-MRC SINR (including estimation residual if any)
         post_sinr = (h_norm2 / max(noise_var_rx, 1e-12)).clamp(min=1e-6, max=1e6)
     else:
-        gram = torch.matmul(h_eff.conj().transpose(-1, -2), h_eff)  # (B, U, Ns, Ns)
-        reg = noise_var_rx if cfg.equalizer == "mmse" else 1e-6
-        eye = torch.eye(n_streams, device=dev, dtype=torch.complex64).view(1, 1, n_streams, n_streams)
-        inv_gram = torch.linalg.inv(gram + reg * eye)  # (B, U, Ns, Ns)
-        w_eq = torch.matmul(inv_gram, h_eff.conj().transpose(-1, -2))  # (B, U, Ns, Nr)
-        x_raw = torch.matmul(w_eq, y_rx.unsqueeze(-1)).squeeze(-1)  # (B, U, Ns)
-
-        # Bias compensation for LMMSE unbiased symbol estimate: diag(W @ H_eff)
-        wh = torch.matmul(w_eq, h_eff)  # (B, U, Ns, Ns)
-        diag_gain = torch.diagonal(wh, dim1=-2, dim2=-1).real.clamp(min=1e-5)  # (B, U, Ns)
-        x_hat = x_raw / diag_gain
-
-        # True post-equalizer signal vs noise + residual interference power
-        interf_pow = torch.sum((wh - torch.diag_embed(torch.diagonal(wh, dim1=-2, dim2=-1))).abs().pow(2), dim=-1)
-        noise_enh = noise_var_rx * torch.sum(w_eq.abs().pow(2), dim=-1)
-        post_sinr = (diag_gain.pow(2) / (interf_pow + noise_enh).clamp(min=1e-12)).clamp(min=1e-6, max=1e6)
+        w_eq, post_sinr = _linear_receiver(h_eff, noise_var_rx, cfg.equalizer)
+        x_hat = (w_eq @ y_rx.unsqueeze(-1)).squeeze(-1)
 
     # Error Vector Magnitude (EVM) against true transmitted constellation points
     evm_num = float(torch.mean((x_hat - x_grid).abs().pow(2)).item())

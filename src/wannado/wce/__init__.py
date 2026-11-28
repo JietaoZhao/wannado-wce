@@ -11,7 +11,7 @@ from typing import Any
 
 from wannado.wce.blocks import BLOCK_EXPORTS, lazy_resolve
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 _SUBMODULES = frozenset(
     {

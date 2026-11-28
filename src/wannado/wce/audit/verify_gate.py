@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 from wannado.wce.audit.preflight import PreflightReport, preflight_wce
 from wannado.wce.audit.rigor_auditor import RigorAuditReport, audit_wce_rigor
 from wannado.wce.blocks import BLOCK_ID_TO_RUNNER
+from wannado.wce.catalog.build_catalog import is_classic_reference, load_catalog
 from wannado.wce.core.types import ProvisionResult
 from wannado.wce.intake.archetypes import SpecAuditReport, audit_wce_spec
 from wannado.wce.intake.composer import compose_wce_spec
@@ -160,8 +162,9 @@ def verify_wce_target(
 
     # Gate 2: Stage 1 Preflight across active blocks
     preflights_dict: dict[str, dict[str, Any]] = {}
-    preflight_ok = True
-    for bid in block_ids:
+    stage0_ok = checks["stage0_spec_audit_ok"]
+    preflight_ok = stage0_ok and bool(block_ids)
+    for bid in block_ids if stage0_ok else []:
         if bid not in BLOCK_ID_TO_RUNNER:
             preflight_ok = False
             red_flags.append(f"unknown_block:{bid}")
@@ -177,11 +180,17 @@ def verify_wce_target(
 
     # Gate 3: Stage 3 Rigor Auditor 2.0 across ComposedWirelessEnv and/or per-block runs
     rigor_reports_dict: dict[str, dict[str, Any]] = {}
-    rigor_ok = True
-    has_baseline = bool(spec_obj and spec_obj.baseline_blocks) or any(
-        bid in {"awgn_link", "wmmse_precoder", "water_filling", "ls_lmmse_csi", "proportional_fair"}
-        for bid in block_ids
-    )
+    rigor_ok = stage0_ok and bool(block_ids)
+    classic_baselines = {card["id"] for card in load_catalog() if is_classic_reference(card)}
+    declared = list(spec_obj.baseline_blocks) if spec_obj is not None else []
+    baseline_ids = list(dict.fromkeys(declared))
+    if not classic_baselines.intersection(declared):
+        baseline_ids.extend(bid for bid in block_ids if bid in classic_baselines and bid not in baseline_ids)
+    for bid in baseline_ids:
+        if bid not in BLOCK_ID_TO_RUNNER:
+            rigor_ok = False
+            red_flags.append(f"unknown_baseline:{bid}")
+    has_baseline = any(bid in classic_baselines for bid in baseline_ids)
     composed_rigor_dict: dict[str, Any] | None = None
     phy_source: Any = None
 
@@ -201,35 +210,35 @@ def verify_wce_target(
             rigor_ok = False
             red_flags.extend(f"composed:{rf}" for rf in comp_rep.red_flags)
         phy_source = ComposedWirelessEnv(spec_obj, batch_size=8, seed=seeds_t[0])
-    else:
-        for bid in block_ids:
-            if bid not in BLOCK_ID_TO_RUNNER:
-                continue
-            mod_path, fn_name = BLOCK_ID_TO_RUNNER[bid]
-            fn = getattr(__import__(mod_path, fromlist=[fn_name]), fn_name)
-            cfg = build_block_config(bid, wce_spec=spec_obj) if spec_obj is not None else None
-            runs: list[ProvisionResult] = []
-            for s in seeds_t:
-                if cfg is not None:
-                    cfg_s = type(cfg)(**{**asdict(cfg), "seed": int(s)})
-                    runs.append(fn(config=cfg_s))
-                else:
-                    runs.append(fn(seed=int(s)))
-            rep = audit_wce_rigor(
-                runs,
-                wce_spec=spec_obj,
-                has_classic_baseline=has_baseline,
-                min_seeds=int(min_seeds),
-            )
-            rigor_reports_dict[bid] = rep.to_dict()
-            if not rep.passed:
-                rigor_ok = False
-                red_flags.extend(f"{bid}:{rf}" for rf in rep.red_flags)
-            if phy_source is None:
-                for tkey in ("h_freq", "h_small", "h", "h_near", "h_eff"):
-                    if tkey in runs[0].tensors:
-                        phy_source = runs[0]
-                        break
+    per_block_ids = block_ids if spec_obj is None else baseline_ids
+    for bid in per_block_ids if stage0_ok else []:
+        if bid not in BLOCK_ID_TO_RUNNER:
+            continue
+        mod_path, fn_name = BLOCK_ID_TO_RUNNER[bid]
+        fn = getattr(__import__(mod_path, fromlist=[fn_name]), fn_name)
+        cfg = build_block_config(bid, wce_spec=spec_obj) if spec_obj is not None else None
+        runs: list[ProvisionResult] = []
+        for s in seeds_t:
+            if cfg is not None:
+                cfg_s = type(cfg)(**{**asdict(cfg), "seed": int(s)})
+                runs.append(fn(config=cfg_s))
+            else:
+                runs.append(fn(seed=int(s)))
+        rep = audit_wce_rigor(
+            runs,
+            wce_spec=spec_obj,
+            has_classic_baseline=has_baseline,
+            min_seeds=int(min_seeds),
+        )
+        rigor_reports_dict[bid] = rep.to_dict()
+        if not rep.passed:
+            rigor_ok = False
+            red_flags.extend(f"{bid}:{rf}" for rf in rep.red_flags)
+        if phy_source is None:
+            for tkey in ("h_freq", "h_small", "h", "h_near", "h_eff"):
+                if tkey in runs[0].tensors:
+                    phy_source = runs[0]
+                    break
     checks["stage3_rigor_audit_ok"] = rigor_ok
 
     # Gate 4: Link-Level OFDM-MIMO PHY Validation
@@ -253,6 +262,11 @@ def verify_wce_target(
                     0.0 <= phy_res.uncoded_ber <= 1.0
                     and 0.0 <= phy_res.coded_ber <= 1.0
                     and 0.0 <= phy_res.coded_bler <= 1.0
+                    and math.isfinite(phy_res.csi_nmse_db)
+                    and math.isfinite(phy_res.mean_post_sinr_db)
+                    and math.isfinite(phy_res.evm_pct) and phy_res.evm_pct >= 0
+                    and math.isfinite(phy_res.effective_goodput_bps_hz) and phy_res.effective_goodput_bps_hz >= 0
+                    and phy_res.num_bits_evaluated > 0 and phy_res.num_blocks_evaluated > 0
                 )
                 if not finite_ok:
                     phy_ok = False
@@ -296,6 +310,10 @@ def verify_wce_target(
         checks["harq_amc_ok"] = harq_ok
         if not harq_ok:
             red_flags.append("harq_amc_combining_anomaly")
+
+    elif run_harq_amc:
+        checks["harq_amc_ok"] = False
+        red_flags.append("harq_amc_no_channel_source")
 
     reg_dict: dict[str, Any] | None = None
     if baseline_report_path is not None:

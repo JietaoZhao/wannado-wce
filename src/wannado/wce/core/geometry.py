@@ -25,17 +25,20 @@ def generate_ppp_positions(
     matching homogeneous Poisson Point Process (PPP) cellular modeling (Andrews et al., 2011).
     """
     gen = rng if rng is not None else np.random.default_rng()
+    if not math.isfinite(area_radius_m) or not 0.0 <= min_distance_m < area_radius_m:
+        raise ValueError("Require finite 0 <= min_distance_m < area_radius_m.")
+    r_min2 = min_distance_m ** 2
+    r_max2 = area_radius_m ** 2
     if num_nodes is None:
         if density_per_m2 is None:
             raise ValueError("Provide either num_nodes or density_per_m2.")
-        area = math.pi * (area_radius_m ** 2)
-        n = int(gen.poisson(max(density_per_m2 * area, 0.0)))
-        n = max(1, n)
+        if not math.isfinite(density_per_m2) or density_per_m2 < 0.0:
+            raise ValueError("density_per_m2 must be finite and nonnegative.")
+        area = math.pi * (r_max2 - r_min2)
+        n = int(gen.poisson(density_per_m2 * area))
     else:
         n = int(num_nodes)
 
-    r_min2 = min(min_distance_m, 0.9 * area_radius_m) ** 2
-    r_max2 = area_radius_m ** 2
     r = np.sqrt(gen.uniform(r_min2, r_max2, size=n))
     phi = gen.uniform(0.0, 2.0 * math.pi, size=n)
     x = r * np.cos(phi)
@@ -88,9 +91,9 @@ def compute_elevation_azimuth(
     dx = delta[..., 0]
     dy = delta[..., 1]
     dz = delta[..., 2]
-    d_2d = torch.sqrt(torch.clamp(dx * dx + dy * dy, min=1e-12))
-    d_3d = torch.sqrt(torch.clamp(dx * dx + dy * dy + dz * dz, min=1e-12))
-    elev = torch.atan2(torch.abs(dz), d_2d)
+    d_2d = torch.linalg.vector_norm(delta[..., :2], dim=-1)
+    d_3d = torch.linalg.vector_norm(delta, dim=-1)
+    elev = torch.atan2(dz, d_2d)
     azim = torch.atan2(dy, dx)
     return d_2d, d_3d, elev, azim
 

@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from wannado.wce.workspace.link_level_phy import ModulationOrder, build_qam_constellation
+from wannado.wce.workspace.link_level_phy import ModulationOrder, _linear_receiver, build_qam_constellation
 
 
 def compute_bit_metric_rate(llrs: torch.Tensor, bits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -182,6 +182,8 @@ class DifferentiableWirelessLink(nn.Module):
 
         if h_chan.ndim != 3:
             raise ValueError(f"Expected 3D MIMO channel tensor (B, Nr, Nt), got {tuple(h_chan.shape)}.")
+        if bits.ndim not in (3, 4) or bits.shape[-1] != self.mapper_demapper.bps:
+            raise ValueError("Expected bits shaped (B, U, Ns, bps) or (B, U, bps).")
         x_syms = self.mapper_demapper.encode(bits)  # (B, U, Ns)
         if x_syms.ndim == 2:
             x_syms = x_syms.unsqueeze(-1)
@@ -214,19 +216,13 @@ class DifferentiableWirelessLink(nn.Module):
             x_hat = self.neural_equalizer(y_rx, h_eff, noise_var)
             post_sinr = torch.full(x_hat.shape, snr_lin, device=x_hat.device, dtype=torch.float32)
         else:
-            gram = torch.matmul(h_eff.conj().transpose(-1, -2), h_eff)
-            reg = noise_var if self.equalizer == "mmse" else 1e-5
-            eye = torch.eye(n_streams, device=h_eff.device, dtype=torch.complex64).unsqueeze(0)
-            w_eq = torch.matmul(torch.linalg.inv(gram + reg * eye), h_eff.conj().transpose(-1, -2))  # (B, Ns, Nr)
-            x_raw = torch.einsum("bmr,bur->bum", w_eq, y_rx)
-            wh = torch.matmul(w_eq, h_eff)  # (B, Ns, Ns)
-            diag_gain = torch.diagonal(wh, dim1=-2, dim2=-1).real.clamp(min=1e-5)  # (B, Ns)
-            x_hat = x_raw / diag_gain.unsqueeze(1)
-            interf = torch.sum((wh - torch.diag_embed(torch.diagonal(wh, dim1=-2, dim2=-1))).real.pow(2) + (wh - torch.diag_embed(torch.diagonal(wh, dim1=-2, dim2=-1))).imag.pow(2), dim=-1)
-            noise_enh = noise_var * torch.sum(w_eq.real.pow(2) + w_eq.imag.pow(2), dim=-1)
-            post_sinr = (diag_gain.pow(2) / (interf + noise_enh).clamp(min=1e-12)).unsqueeze(1).expand_as(x_hat.real)
+            w_eq, sinr_per_stream = _linear_receiver(h_eff, noise_var, self.equalizer)
+            x_hat = torch.einsum("bmr,bur->bum", w_eq, y_rx)
+            post_sinr = sinr_per_stream.unsqueeze(1).expand_as(x_hat.real)
 
         llrs = self.mapper_demapper.demap_llr(x_hat, post_sinr)
+        if bits.ndim == 3:
+            llrs = llrs.squeeze(-2)
         bce_loss, bicm_air = compute_bit_metric_rate(llrs, bits)
         evm_sq = torch.mean((x_hat - x_syms).real.pow(2) + (x_hat - x_syms).imag.pow(2))
         evm_pct = 100.0 * torch.sqrt(evm_sq.clamp(min=1e-12))

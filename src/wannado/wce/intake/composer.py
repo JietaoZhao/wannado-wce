@@ -12,7 +12,7 @@ from wannado.wce.catalog.build_catalog import load_catalog
 from wannado.wce.core.provenance import MECHANISM_PROVENANCE, STANDARDS_PROVENANCE
 from wannado.wce.core.types import ParamProvenance
 from wannado.wce.core.units import rayleigh_distance_m, wavelength_m
-from wannado.wce.intake.archetypes import audit_wce_spec
+from wannado.wce.intake.archetypes import audit_wce_spec, radio_parameter_errors
 from wannado.wce.intake.spec import WCESpec
 
 
@@ -723,15 +723,20 @@ def update_wce_spec_with_diff(
         "traffic_model",
         "topology_type",
     }
+    unknown = patch.keys() - valid_fields
+    if unknown:
+        raise ValueError(f"Unknown WCE fields: {', '.join(sorted(unknown))}")
     for k, v in patch.items():
-        if k in valid_fields:
-            old_val = getattr(after, k)
-            setattr(after, k, v)
-            if k == "numerology_mu":
-                after.slot_duration_ms = 1.0 / (2 ** int(v))
-                changed["slot_duration_ms"] = {"before": before.slot_duration_ms, "after": after.slot_duration_ms}
-            if old_val != v:
-                changed[k] = {"before": old_val, "after": v}
+        old_val = getattr(after, k)
+        setattr(after, k, v)
+        if old_val != v:
+            changed[k] = {"before": old_val, "after": v}
+    errors = radio_parameter_errors(after)
+    if errors:
+        raise ValueError("; ".join(errors))
+    if "numerology_mu" in patch and "slot_duration_ms" not in patch:
+        after.slot_duration_ms = 1.0 / (2 ** after.numerology_mu)
+        changed["slot_duration_ms"] = {"before": before.slot_duration_ms, "after": after.slot_duration_ms}
 
     # Recompute physical aperture when num_tx changes unless explicit aperture_m supplied
     if "num_tx" in patch and "aperture_m" not in patch:

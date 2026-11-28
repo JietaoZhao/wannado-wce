@@ -17,6 +17,11 @@ BLOCKS_DIR = WCE_ROOT / "blocks"
 REGISTRY_PATH = Path(__file__).resolve().parent / "registry.json"
 
 
+def is_classic_reference(card: dict[str, Any]) -> bool:
+    """Recognize a catalogued classical model or the standard WMMSE control."""
+    return card.get("era") == "classic" or card.get("id") == "wmmse_precoder"
+
+
 def discover_block_metas() -> list[dict[str, Any]]:
     """Scan all CleanRL-style single-file wireless blocks and extract verified WCEMeta cards."""
     cards: list[dict[str, Any]] = []

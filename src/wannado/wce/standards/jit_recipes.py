@@ -307,6 +307,8 @@ def run_self_test(*, require_live: bool = False) -> dict[str, Any]:
         "verification_mode": mode,
         "live_library_installed": sionna_loaded,
         "live_probe_passed": live_probe_passed,
+        "live_probe_scope": "module_import",
+        "channel_input_source": "synthetic",
         "live_detail": live_detail,
         "verification": verdict,
         "rigor_passed": rigor.passed,
@@ -414,6 +416,8 @@ def run_self_test(scenario: str = "asu_campus_3p5", *, require_live: bool = Fals
         "verification_mode": mode,
         "live_library_installed": dm_loaded,
         "live_probe_passed": live_probe_passed,
+        "live_probe_scope": "module_import",
+        "channel_input_source": "synthetic",
         "live_detail": live_detail,
         "readiness": readiness,
         "verification": verdict,
@@ -535,6 +539,7 @@ Run self-test:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 from typing import Any
 
@@ -557,7 +562,14 @@ def adapt_array(raw_arr: Any, *, complex_pair_last_dim: bool = False) -> dict[st
 
 def run_self_test(*, require_live: bool = False) -> dict[str, Any]:
     readiness = check_tool_platform_readiness("{recipe.tool_id}")
-    live_loaded = bool(readiness.get("installed", False))
+    installed = bool(readiness.get("installed", False))
+    live_loaded = False
+    if installed:
+        try:
+            importlib.import_module({ECOSYSTEM_REGISTRY[recipe.tool_id].python_import_name!r})
+            live_loaded = True
+        except Exception:  # A discoverable package can still have an unavailable native runtime.
+            pass
     rng = np.random.default_rng(11)
     synth = (rng.normal(size=(8, 2, 4)) + 1j * rng.normal(size=(8, 2, 4))) * 0.05
     adapted = adapt_array(synth)
@@ -565,8 +577,10 @@ def run_self_test(*, require_live: bool = False) -> dict[str, Any]:
     return {{
         "tool_id": "{recipe.tool_id}",
         "verification_mode": "live_runtime_probe" if live_loaded else "synthetic_contract_smoke",
-        "live_library_installed": live_loaded,
-        "live_probe_passed": True if live_loaded else None,
+        "live_library_installed": installed,
+        "live_probe_passed": live_loaded if installed else None,
+        "live_probe_scope": "module_import",
+        "channel_input_source": "synthetic",
         "readiness": readiness,
         "verification": adapted["verification"],
         "ok": ok,
@@ -650,12 +664,15 @@ def verify_jit_adapter_file(
     try:
         parsed = json.loads(proc.stdout)
         if "ok" in parsed:
-            ok_flag = bool(parsed["ok"]) and proc.returncode == 0
+            ok_flag = parsed["ok"] is True and proc.returncode == 0
         else:
             ok_flag = (
                 bool(parsed.get("rigor_passed") or (parsed.get("verification") or {}).get("ok"))
                 and proc.returncode == 0
             )
+        if require_live:
+            ok_flag = (ok_flag and parsed.get("verification_mode") == "live_runtime_probe"
+                       and parsed.get("live_probe_passed") is True and parsed.get("live_library_installed") is True)
         return {
             "ok": ok_flag,
             "returncode": proc.returncode,

@@ -9,6 +9,13 @@ import numpy as np
 
 from wannado.wce.core.units import SPEED_OF_LIGHT_MPS
 
+# TR 38.901 Table 7.5-3. Each magnitude occurs once with either sign.
+CDL_RAY_OFFSETS = tuple(
+    sign * magnitude
+    for sign in (1, -1)
+    for magnitude in (0.0447, 0.1413, 0.2492, 0.3715, 0.5129, 0.6797, 0.8844, 1.1481, 1.5195, 2.1551)
+)
+
 Scenario38901 = Literal[
     "UMa",
     "UMi",
@@ -123,7 +130,7 @@ CDL_PROFILES: dict[str, dict[str, np.ndarray | float]] = {
         ]),
         "aoa_deg": np.array([
             -173.3, -173.3, -173.3, 125.5, -88.0, 155.1, 155.1, 155.1,
-            -89.8, 132.1, -83.8, 95.3, 103.7, -87.8, -92.5, -139.1,
+            -89.8, 132.1, -83.6, 95.3, 103.7, -87.8, -92.5, -139.1,
             -90.6, 58.6, -79.0, 65.8, 52.7, 88.7, -60.4,
         ]),
     },
@@ -157,15 +164,15 @@ CDL_PROFILES: dict[str, dict[str, np.ndarray | float]] = {
     },
     "CDL-E": {
         "k_db": 22.0,
-        "delays_norm": TDL_PROFILES["TDL-E"]["delays_norm"],
+        "delays_norm": np.array([0.0, 0.0, 0.5133, 0.544, 0.563, 0.544, 0.7112, 1.9092, 1.9293, 1.9589, 2.6426, 3.7136, 5.4524, 12.0034, 20.6419]),
         "powers_db": TDL_PROFILES["TDL-E"]["powers_db"],
         "aod_deg": np.array([
             0.0, 0.0, 57.5, 57.5, 57.5, -20.1, 16.2, 9.3,
-            9.3, 9.3, -19.2, 29.7, 31.7, -15.7, -12.9,
+            9.3, 9.3, 19.0, 32.7, 0.5, 55.9, 57.6,
         ]),
         "aoa_deg": np.array([
             -180.0, -180.0, 18.2, 18.2, 18.2, 101.8, 112.9, -155.5,
-            -155.5, -155.5, -127.4, -110.7, -47.9, 67.5, -134.0,
+            -155.5, -155.5, -143.3, -94.7, 147.0, -36.2, -26.0,
         ]),
     },
 }
@@ -182,7 +189,10 @@ def compute_los_probability_tr38901(
     h_bs_m: float = 8.0,
 ) -> np.ndarray:
     """Compute LoS probability Pr_LOS per 3GPP TR 38.901 Table 7.4.2-1."""
-    d = np.maximum(np.asarray(d_2d_out_m, dtype=np.float64), 1e-3)
+    distances = np.asarray(d_2d_out_m, dtype=np.float64)
+    if not distances.size or not np.isfinite(distances).all() or np.any(distances < 0):
+        raise ValueError("Distances must be nonempty, finite and nonnegative.")
+    d = np.maximum(distances, 1e-3)
     if scenario == "UMi":
         p = np.where(d <= 18.0, 1.0, (18.0 / d) + np.exp(-d / 36.0) * (1.0 - 18.0 / d))
         return np.clip(p, 0.0, 1.0)
@@ -204,16 +214,20 @@ def compute_los_probability_tr38901(
             np.where(d <= 49.0, np.exp(-(d - 5.0) / 70.8), np.exp(-(d - 49.0) / 211.7) * 0.54),
         )
 
-    if scenario.startswith("InF"):
-        if scenario == "InF-HH":
+    if scenario in ("InF-SL", "InF-DL", "InF-SH", "InF-DH", "InF-HH"):
+        if not 0.0 <= clutter_density_r <= 1.0 or not math.isfinite(d_clutter_m) or d_clutter_m <= 0:
+            raise ValueError("Clutter density must be in [0, 1] and clutter size must be positive.")
+        if scenario == "InF-HH" or clutter_density_r == 0:
             return np.ones_like(d)
+        if clutter_density_r == 1:
+            return np.asarray(distances == 0, dtype=np.float64)
         if scenario in ("InF-SL", "InF-DL"):
-            k_sub = -d_clutter_m / math.log(max(1e-6, 1.0 - clutter_density_r))
+            k_sub = -d_clutter_m / math.log1p(-clutter_density_r)
         else:
-            denom = math.log(max(1e-6, 1.0 - clutter_density_r))
+            denom = math.log1p(-clutter_density_r)
             scale = max(1e-3, (h_bs_m - h_ut_m) / max(1e-3, h_c_m - h_ut_m))
             k_sub = -(d_clutter_m / denom) * scale
-        return np.exp(-d / max(k_sub, 1e-3))
+        return np.exp(-distances / k_sub)
 
     raise ValueError(f"Unsupported TR 38.901 scenario '{scenario}'.")
 
@@ -259,6 +273,12 @@ def _select_sf_std(los_mask: np.ndarray, sf_los: float, sf_nlos: float) -> float
     return np.where(los_mask, float(sf_los), float(sf_nlos))
 
 
+def validate_tr38901_carrier(fc_ghz: float, *, max_ghz: float = 100.0) -> None:
+    """Check the applicable carrier-frequency range before channel synthesis."""
+    if not 0.5 <= fc_ghz <= max_ghz:
+        raise ValueError(f"TR 38.901 requires a carrier in [0.5, {max_ghz:g}] GHz.")
+
+
 def compute_pathloss_tr38901_db(
     scenario: str,
     d_2d_m: np.ndarray,
@@ -272,7 +292,11 @@ def compute_pathloss_tr38901_db(
     rng: np.random.Generator | None = None,
 ) -> tuple[np.ndarray, float | np.ndarray]:
     """Compute (PathLoss_dB, shadow_fading_std_dB) per 3GPP TR 38.901 Table 7.4.1-1."""
-    d2 = np.maximum(np.asarray(d_2d_m, dtype=np.float64), 1.0)
+    validate_tr38901_carrier(fc_ghz, max_ghz=30.0 if scenario == "RMa" else 100.0)
+    distances = np.asarray(d_2d_m, dtype=np.float64)
+    if not distances.size or not np.isfinite(distances).all() or np.any(distances < 0):
+        raise ValueError("Distances must be nonempty, finite and nonnegative.")
+    d2 = np.maximum(distances, 1.0)
     d3 = np.sqrt(d2 ** 2 + (h_bs_m - h_ut_m) ** 2)
     fc = float(fc_ghz)
     los_mask = np.broadcast_to(np.asarray(is_los, dtype=bool), d2.shape)
@@ -337,7 +361,7 @@ def compute_pathloss_tr38901_db(
         sf_std = _select_sf_std(los_mask, 3.0, 8.03)
         return pl, sf_std
 
-    if scenario.startswith("InF"):
+    if scenario in ("InF-SL", "InF-DL", "InF-SH", "InF-DH", "InF-HH"):
         pl_los = 31.84 + 21.50 * np.log10(d3) + 19.00 * math.log10(fc)
         nlos_table = {
             "InF-SL": (33.00, 25.50, 5.7),

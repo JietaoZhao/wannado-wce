@@ -6,7 +6,7 @@
 
 **Standards-Anchored, Just-in-Time (JIT) Wireless Communication Environment Quick Provisioning for 5G-Advanced, 6G / IMT-2030, ISAC, RIS, Near-Field XL-MIMO, NTN, UAV, V2X, and AI-Native Networks**
 
-[![Version](https://img.shields.io/badge/version-1.3.0-2563eb)](https://github.com/JietaoZhao/wannado-wce/blob/main/pyproject.toml)
+[![Version](https://img.shields.io/badge/version-1.4.0-2563eb)](https://github.com/JietaoZhao/wannado-wce/blob/main/pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-0f766e)](https://github.com/JietaoZhao/wannado-wce/blob/main/pyproject.toml)
 [![Standards](https://img.shields.io/badge/standards-21%20ITU%2F3GPP%2FETSI%2FIEEE-7c3aed)](#1-authoritative-standards--scenario-matrix-21-standards--6-imt-2030-scenarios)
 [![Blocks](https://img.shields.io/badge/executable%20blocks-33%20single--file-059669)](#2-the-33-block-single-file-arsenal-classic--2025-frontier)
@@ -20,10 +20,14 @@
 2. **Anchors Every Knob to Authority**: Maps **every physical setting** (pathloss, LoS probability, NR numerology, O2I loss, antenna spacing, Doppler, traffic queue, clutter/RCS) to **21 codified ITU-R / 3GPP / ETSI / IEEE standards** and canonical papers.
 3. **Executes Just-in-Time (JIT) Assembly**: Uses fast built-in PyTorch/NumPy **Tier 0** kernels immediately, while recommending and scripting exact pull commands for **18 external simulators/libraries** (Sionna RT, DeepMIMO, QuaDRiGa, ns-3/5G-LENA, OpenAirInterface, srsRAN, FlexRIC, pyAerial, HermesPy, TorchSig) **only after** checking your OS/GPU/disk compatibility and confirming with you.
 4. **Audits 10 Physical, Statistical & Provenance Traps (`RigorAuditor 2.0` + `wannado-wce verify`)**: Automatically flags channel power drift, dB/linear noise bugs, future CSI leakage, Doppler coherence violations, passive RIS `|phi_m| > 1`, far-field misuse inside the Rayleigh distance `Z_R = 2D^2/lambda`, missing classical baselines, zero-variance deterministic stubs, coarse RIS quantization / aperture mismatches, and incomplete `Table I` provenance.
-5. **PyTorch-Native Differentiable PHY, RF Impairments, SigMF & 3GPP QC-LDPC (`phy/`, `rf/`, `evaluate_link_level_phy`, `evaluate_harq_amc_link`)**: Includes vectorized PyTorch Quasi-Cyclic LDPC + Normalized Min-Sum BP across TS 38.214 `QPSK`/`16QAM`/`64QAM`/`256QAM` + **HARQ Chase & Incremental Redundancy (IR)** + 2D-DMRS slot interpolation, **end-to-end differentiable BICM transceiver (`DifferentiableWirelessLink` + `DifferentiableRISChannel` + Log-MAP LLR demapper)**, differentiable **RF front-end impairments** (`RFImpairmentChain`: Rapp PA AM/AM-AM/PM, Wiener phase noise, CFO, IQ imbalance, STE ADC), and **SigMF v1.x** `.sigmf-meta`/`.sigmf-data` capture interop with SHA-512 verification.
-6. **3D Dual-Pol TR 38.901, MU-MIMO Interference, O-RAN E2SM-KPM v3 & Calibrated Evidence Dossiers**: Supports Table 7.3-1 3D ±45° dual-polarized CDL channels (`generate_tr38901_3d_dualpol_channel`), `SpatialConsistencyField`, causal RZF MU-MIMO spatial interference (`enable_mu_mimo_interference=True`), 7-check **3GPP/ITU Calibration Suite** (`wannado-wce calibrate`), standardized **O-RAN E2SM-KPM v3.0** streaming (`ORANKPMTelemetryAdapter`), cryptographically sealed dossiers (`build_wce_dossier`), PR regression gating, plus `environment_provenance.md` (`Table I`), `booktabs` LaTeX, and zero-hallucination `references.bib`.
+5. **PyTorch-Native Differentiable PHY, RF Impairments, SigMF & Research QC-LDPC (`phy/`, `rf/`, `evaluate_link_level_phy`, `evaluate_harq_amc_link`)**: Includes a research QC-LDPC graph with normalized min-sum decoding, a subset of TS 38.214 MCS entries and TS 38.211 modulation labels for `QPSK`/`16QAM`/`64QAM`/`256QAM` + **HARQ Chase & Incremental Redundancy (IR)** + 2D-DMRS slot interpolation, **end-to-end differentiable BICM transceiver (`DifferentiableWirelessLink` + `DifferentiableRISChannel` + Log-MAP LLR demapper)**, differentiable **RF front-end impairments** (`RFImpairmentChain`: Rapp PA AM/AM-AM/PM, Wiener phase noise, CFO, IQ imbalance, STE ADC), and **SigMF v1.x** `.sigmf-meta`/`.sigmf-data` capture interop with SHA-512 verification.
+6. **3D Dual-Pol TR 38.901, MU-MIMO Interference, O-RAN E2SM-KPM v3 & Calibrated Evidence Dossiers**: Supports Table 7.3-1 3D ±45° dual-polarized CDL channels (`generate_tr38901_3d_dualpol_channel`), `SpatialConsistencyField`, causal RZF MU-MIMO spatial interference (`enable_mu_mimo_interference=True`), 7-check **3GPP/ITU Calibration Suite** (`wannado-wce calibrate`), **O-RAN E2SM-KPM v3.0**-aligned JSON telemetry for a simulated single-DRB UE (`ORANKPMTelemetryAdapter`), cryptographically sealed dossiers (`build_wce_dossier`), PR regression gating, plus `environment_provenance.md` (`Table I`), `booktabs` LaTeX, and zero-hallucination `references.bib`.
 
 ---
+
+## Audit your own PyTorch channel
+
+Run `wannado-wce study --example --train-steps 8 --out ./wce_lab/review`, then open `review.html` inside the new directory. Replace `--example` with `--channel ./my_channel.py` to measure your own MIMO implementation. The packet separates its gradients and power measurements from the WCE reference calibration. Use `capture-check` to compare a pair of external SigMF recordings. Recipients can use `study-verify` to authenticate a delivered packet and `study-compare` to compute matched differences by seed. The [expert study cookbook](docs/expert-studies.md) includes a reproducible workflow and the supported measurement conventions.
 
 ## Quick Start
 
@@ -108,6 +112,9 @@ Running [`benchmarks/bench_3gpp_and_imt2030.py`](https://github.com/JietaoZhao/w
 ![Near-Field XL-MIMO, WMMSE/ZF/MRT & Pilot CSI Baselines](https://raw.githubusercontent.com/JietaoZhao/wannado-wce/main/benchmarks/assets/ris_nearfield_baselines.png)
 
 ### Link-Level Coded OFDM-MIMO PHY (`evaluate_link_level_phy`)
+
+The research HARQ link uses fixed-size information blocks, a simulator-specific parity-check graph, a fixed link-adaptation margin and simulated ACK/NACK feedback. The time-domain OFDM link implements cyclic-prefix evaluation. KPM export reports served traffic, a resource-element RSRP estimate and a queue-based XR delay-budget estimate. External E2 interoperability and NR modem conformance require separate validation.
+
 ![Link-Level OFDM-MIMO LDPC BLER, EVM & Pilot Channel Estimation](https://raw.githubusercontent.com/JietaoZhao/wannado-wce/main/benchmarks/assets/link_level_ofdm_bler.png)
 
 - **TR 38.901 & TR 38.811 Fidelity**: Verified dual-slope pathloss transitions across `UMa`/`UMi`/`RMa`/`InF` and LEO `600 km` elevation SNR monotonicity (`10°` → `90°`: `-6.92 dB` → `+3.77 dB` in S-band).

@@ -24,7 +24,8 @@ from wannado.wce.core.provenance import STANDARDS_PROVENANCE
 from wannado.wce.core.types import ParamProvenance, ProvisionResult, WCEMeta
 from wannado.wce.core.units import doppler_max_hz
 from wannado.wce.core.utils import complex_normal, resolve_device, set_global_seed
-from wannado.wce.standards.gpp_38901 import CDL_PROFILES, TDL_PROFILES
+from wannado.wce.standards.gpp_38901 import CDL_PROFILES, CDL_RAY_OFFSETS, TDL_PROFILES, validate_tr38901_carrier
+from wannado.wce.standards.gpp_38901_3d import CDL_3D_PARAMS
 from wannado.wce.standards.gpp_extensions import get_nr_numerology
 
 META = WCEMeta(
@@ -76,6 +77,7 @@ def provision_tr38901_cdl_tdl(config: CDLTDLConfig | None = None, **overrides: A
     if overrides:
         cfg = CDLTDLConfig(**{**asdict(cfg), **overrides})
     t0 = time.perf_counter()
+    validate_tr38901_carrier(cfg.fc_ghz)
     set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)
 
@@ -92,56 +94,54 @@ def provision_tr38901_cdl_tdl(config: CDLTDLConfig | None = None, **overrides: A
     k_db = float(prof.get("k_db", float("-inf")))
     has_los_ray = math.isfinite(k_db)
 
-    # Spatial steering (CDL uses sub-ray angular spread; TDL uses i.i.d. MIMO; D/E profiles honor k_db LoS ray)
     fd = doppler_max_hz(cfg.speed_mps, cfg.fc_ghz * 1e9)
     t_grid = torch.arange(cfg.num_slots, device=dev, dtype=torch.float32) * slot_sec
-    f_grid = (torch.arange(cfg.num_subcarriers, device=dev, dtype=torch.float32) - 0.5 * cfg.num_subcarriers) * scs_hz
-
-    tap_angles = (torch.rand((cfg.batch_size, n_taps), device=dev) * 2.0 - 1.0) * math.pi
-    doppler_phase = 2.0 * math.pi * fd * torch.cos(tap_angles).unsqueeze(-1) * t_grid  # (B, L, T)
-    freq_phase = -2.0 * math.pi * delays_sec.unsqueeze(-1) * f_grid  # (L, Nsc)
-    tf_phase = torch.complex(
-        torch.cos(freq_phase.unsqueeze(0).unsqueeze(-1) + doppler_phase.unsqueeze(2)),
-        torch.sin(freq_phase.unsqueeze(0).unsqueeze(-1) + doppler_phase.unsqueeze(2)),
-    )  # (B, L, Nsc, T)
+    f_grid = (torch.arange(cfg.num_subcarriers, device=dev) - cfg.num_subcarriers // 2) * scs_hz
 
     if is_cdl:
+        # Azimuth-only ULA projection, with motion along the azimuth-zero axis.
         aod_rad = torch.deg2rad(torch.as_tensor(prof["aod_deg"], device=dev, dtype=torch.float32))
         aoa_rad = torch.deg2rad(torch.as_tensor(prof["aoa_deg"], device=dev, dtype=torch.float32))
-        # Expand each NLOS cluster into sub-rays across cluster angular spread (~3 deg ASD / ~8 deg ASA)
-        n_sub = 8
-        offsets = torch.linspace(-1.0, 1.0, n_sub, device=dev, dtype=torch.float32)
-        sub_aod = aod_rad.unsqueeze(-1) + offsets * math.radians(3.0)
-        sub_aoa = aoa_rad.unsqueeze(-1) + offsets * math.radians(8.0)
-        a_tx = ula_farfield_steering(cfg.num_tx, sub_aod)  # (L, M, Nt)
-        a_rx = ula_farfield_steering(cfg.num_rx, sub_aoa)  # (L, M, Nr)
-        ray_coeff = complex_normal((cfg.batch_size, n_taps, n_sub), variance=1.0 / n_sub, device=dev)
-        spatial_nlos = math.sqrt(cfg.num_tx * cfg.num_rx) * torch.einsum("blm,lmn,lmk->blnk", ray_coeff, a_rx, a_tx.conj())
+        offsets = torch.tensor(CDL_RAY_OFFSETS, device=dev)
+        n_sub = len(offsets)
+        pairing = torch.rand((n_taps, n_sub), device=dev).argsort(dim=1)
+        spreads = CDL_3D_PARAMS[cfg.profile]
+        sub_aod = aod_rad[:, None] + offsets * math.radians(spreads["c_asd_deg"])
+        sub_aoa = aoa_rad[:, None] + offsets[pairing] * math.radians(spreads["c_asa_deg"])
+        phi = 2 * math.pi * torch.rand((cfg.batch_size, n_taps, n_sub), device=dev)
+        rays = torch.polar(torch.full_like(phi, 1 / math.sqrt(n_sub)), phi)
         if has_los_ray:
-            # TR 38.901 Tables 7.7.1-4/5: tap 0 IS the specular LoS component (power p_lin[0]) and taps 1..L-1
-            # are the Rayleigh clusters (including tap 1 at delay 0.0000), so p_lin already embodies k_db exactly.
-            a_tx0 = ula_farfield_steering(cfg.num_tx, aod_rad[:1])
-            a_rx0 = ula_farfield_steering(cfg.num_rx, aoa_rad[:1])
-            phi0 = torch.rand((cfg.batch_size, 1, 1), device=dev) * (2.0 * math.pi)
-            h_los0 = math.sqrt(cfg.num_tx * cfg.num_rx) * torch.complex(torch.cos(phi0), torch.sin(phi0)) * torch.einsum(
-                "ln,lm->lnm", a_rx0, a_tx0.conj()
-            )
-            spatial = spatial_nlos * torch.sqrt(p_lin).view(1, n_taps, 1, 1)
-            spatial[:, 0] = math.sqrt(float(p_lin[0].item())) * h_los0
-        else:
-            spatial = spatial_nlos * torch.sqrt(p_lin).view(1, n_taps, 1, 1)
+            sub_aod[0], sub_aoa[0] = aod_rad[0], aoa_rad[0]
+            rays[:, 0] = 0
+            rays[:, 0, 0] = torch.polar(torch.ones_like(phi[:, 0, 0]), phi[:, 0, 0])
+        a_tx = ula_farfield_steering(cfg.num_tx, sub_aod)
+        a_rx = ula_farfield_steering(cfg.num_rx, sub_aoa)
+        phase = 2 * math.pi * fd * torch.cos(sub_aoa[:, :, None]) * t_grid
+        time_response = torch.polar(torch.ones_like(phase), phase)
+        fading = math.sqrt(cfg.num_tx * cfg.num_rx) * torch.einsum(
+            "blm,lmr,lmn,lmt->blrnt", rays, a_rx, a_tx.conj(), time_response,
+        )
     else:
-        spatial_nlos = complex_normal((cfg.batch_size, n_taps, cfg.num_rx, cfg.num_tx), variance=1.0, device=dev)
+        # Finite angular quadrature of the classical isotropic Doppler spectrum.
+        # A random rotation per tap and realization makes its ensemble covariance J0.
+        n_waves = 32
+        rotation = torch.rand((cfg.batch_size, n_taps, 1), device=dev)
+        angles = 2 * math.pi * (torch.arange(n_waves, device=dev) + rotation) / n_waves
+        phase = 2 * math.pi * fd * angles.cos().unsqueeze(-1) * t_grid
+        time_response = torch.polar(torch.ones_like(phase), phase)
+        rays = complex_normal(
+            (cfg.batch_size, n_taps, cfg.num_rx, cfg.num_tx, n_waves), variance=1 / n_waves, device=dev,
+        )
+        fading = torch.einsum("blrnm,blmt->blrnt", rays, time_response)
         if has_los_ray:
-            # TR 38.901 Tables 7.7.2-4/5: tap 0 IS the specular LoS component (power p_lin[0]) and taps 1..L-1
-            # are the Rayleigh taps (tap 1 at delay 0.0000 gives exact tap-1 Rician K = p_lin[0]/p_lin[1]).
-            phi0 = torch.rand((cfg.batch_size, 1, 1), device=dev) * (2.0 * math.pi)
-            spatial = spatial_nlos * torch.sqrt(p_lin).view(1, n_taps, 1, 1)
-            spatial[:, 0] = math.sqrt(float(p_lin[0].item())) * torch.complex(torch.cos(phi0), torch.sin(phi0))
-        else:
-            spatial = spatial_nlos * torch.sqrt(p_lin).view(1, n_taps, 1, 1)
+            # Clause 7.7.2 gives a discrete spectral line at fS = 0.7 fD.
+            phase0 = 2 * math.pi * torch.rand((cfg.batch_size, 1), device=dev)
+            spec_phase = phase0 + 2 * math.pi * 0.7 * fd * t_grid
+            fading[:, 0] = torch.polar(torch.ones_like(spec_phase), spec_phase)[:, None, None, :]
 
-    h_freq = torch.einsum("blnm,blft->bnmft", spatial, tf_phase).to(torch.complex64)
+    phase_f = -2 * math.pi * delays_sec[:, None] * f_grid
+    tap_response = torch.polar(p_lin.sqrt()[:, None].expand_as(phase_f), phase_f)
+    h_freq = torch.einsum("blrnt,lf->brnft", fading, tap_response)
 
     prov = [
         ParamProvenance("profile", cfg.profile, "enum", "TR 38.901 TDL/CDL delay-power profile", "gpp_tr38901", "Clause 7.7", "3gpp_tr38901", "Tabulated relative tap delays, powers, and AoA/AoD clusters."),

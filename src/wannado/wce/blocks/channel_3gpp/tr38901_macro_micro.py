@@ -97,9 +97,16 @@ def provision_tr38901_uma_umi_rma(config: TR38901MacroMicroConfig | None = None,
     p_los = compute_los_probability_tr38901(cfg.scenario, d_2d, h_ut_m=cfg.h_ut_m, h_bs_m=cfg.h_bs_m)
     is_los = rng.uniform(0.0, 1.0, size=cfg.num_links) < p_los
 
+    if not 0.0 <= cfg.o2i_fraction <= 1.0:
+        raise ValueError("o2i_fraction must lie in [0, 1].")
+    if cfg.scenario == "RMa" and cfg.o2i_fraction > 0 and cfg.o2i_model != "low_loss":
+        raise ValueError("TR 38.901 specifies only low-loss O2I penetration for RMa.")
+    o2i_mask = rng.uniform(0.0, 1.0, size=cfg.num_links) < cfg.o2i_fraction
+    max_indoor = 10.0 if cfg.scenario == "RMa" else 25.0
+    d_in = rng.uniform(0.0, max_indoor, size=(2, cfg.num_links)).min(axis=0)
     pl_db, sf_std_db = compute_pathloss_tr38901_db(
         cfg.scenario,
-        d_2d,
+        d_2d + np.where(o2i_mask, d_in, 0.0),
         cfg.fc_ghz,
         is_los=is_los,
         h_bs_m=cfg.h_bs_m,
@@ -108,8 +115,6 @@ def provision_tr38901_uma_umi_rma(config: TR38901MacroMicroConfig | None = None,
     )
     sf_db = rng.normal(0.0, sf_std_db, size=cfg.num_links)
 
-    o2i_mask = rng.uniform(0.0, 1.0, size=cfg.num_links) < cfg.o2i_fraction
-    d_in = rng.uniform(0.0, 25.0 if cfg.scenario != "RMa" else 10.0, size=cfg.num_links)
     o2i_loss = np.where(
         o2i_mask,
         compute_o2i_penetration_db(cfg.fc_ghz, model=cfg.o2i_model, d_2d_in_m=d_in, rng=rng),

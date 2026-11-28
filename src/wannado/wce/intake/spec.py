@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+import math
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,13 @@ from wannado.wce.core.units import (
     rayleigh_distance_m,
     thermal_noise_power_dbm,
 )
+
+
+def escape_latex_text(value: Any) -> str:
+    """Escape literal table text in one pass so generated TeX is never escaped again."""
+    literals = {"\\": r"\textbackslash{}", "{": r"\{", "}": r"\}", "^": r"\^{}",
+                "~": r"\~{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#", "_": r"\_"}
+    return "".join(literals.get(char, char) for char in str(value))
 
 
 @dataclass
@@ -126,12 +134,36 @@ class WCESpec:
         )
 
     @classmethod
-    def load(cls, path: str | Path) -> WCESpec:
+    def load(cls, path: str | Path, *, strict: bool = False) -> WCESpec:
+        """Load a spec; strict studies reject misspelled fields and lossy numeric coercions."""
         p = Path(path)
         raw = p.read_text(encoding="utf-8")
-        if p.suffix.lower() in (".yaml", ".yml"):
-            return cls.from_dict(yaml.safe_load(raw))
-        return cls.from_dict(json.loads(raw))
+        try:
+            data = yaml.safe_load(raw) if p.suffix.lower() in (".yaml", ".yml") else json.loads(raw)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid WCESpec YAML: {exc}") from exc
+        if strict:
+            if not isinstance(data, dict):
+                raise ValueError("Expected a WCESpec mapping.")
+            known = {f.name: f for f in fields(cls)}
+            extra = set(data) - set(known) - {"derived_physics"}
+            if extra:
+                raise ValueError(f"Unknown WCESpec field(s): {', '.join(sorted(map(str, extra)))}")
+            for name, descriptor in known.items():
+                if name not in data:
+                    continue
+                value = data[name]
+                if type(descriptor.default) is int and type(value) is not int:
+                    raise ValueError(f"WCESpec {name} requires an integer.")
+                if type(descriptor.default) is float and (
+                    type(value) not in (int, float) or not math.isfinite(value)
+                ):
+                    raise ValueError(f"WCESpec {name} requires a finite number.")
+                if descriptor.type == "str" and not isinstance(value, str):
+                    raise ValueError(f"WCESpec {name} requires a string.")
+                if descriptor.default_factory is list and not isinstance(value, list):
+                    raise ValueError(f"WCESpec {name} requires a list.")
+        return cls.from_dict(data)
 
     def format_system_parameter_table_md(self) -> str:
         """Render the complete System Simulation Parameters Table (Table I) with authoritative provenance in Markdown."""
@@ -148,23 +180,11 @@ class WCESpec:
 
     def format_system_parameter_table_tex(self) -> str:
         """Render publication-ready LaTeX booktabs Table I: System Simulation Parameters with per-row \\cite{...}."""
-        def _esc(val: Any) -> str:
-            return (
-                str(val)
-                .replace("&", "\\&")
-                .replace("%", "\\%")
-                .replace("$", "\\$")
-                .replace("#", "\\#")
-                .replace("_", "\\_")
-                .replace("^", "\\^{}")
-                .replace("~", "\\~{}")
-            )
-
         lines = [
             "% Requires \\usepackage{booktabs}",
             "\\begin{table}[t]",
             "  \\centering",
-            f"  \\caption{{Standards-Anchored System Simulation Parameters for {_esc(self.problem_name)} (IMT-2030 {_esc(self.imt2030_scenario)}).}}",
+            f"  \\caption{{Standards-Anchored System Simulation Parameters for {escape_latex_text(self.problem_name)} (IMT-2030 {escape_latex_text(self.imt2030_scenario)}).}}",
             "  \\label{tab:wce_system_parameters}",
             "  \\begin{tabular}{llll}",
             "    \\toprule",
@@ -175,11 +195,11 @@ class WCESpec:
             val_s = str(p.value).strip()
             unit_s = str(p.unit).strip() if p.unit is not None else ""
             if not unit_s or unit_s in ("enum", "dimensionless", "block") or unit_s.lower() in val_s.lower():
-                val_unit = _esc(val_s)
+                val_unit = escape_latex_text(val_s)
             else:
-                val_unit = f"{_esc(val_s)} {_esc(unit_s)}"
-            auth = f"{_esc(p.authority_id)} ({_esc(p.authority_section)})"
+                val_unit = f"{escape_latex_text(val_s)} {escape_latex_text(unit_s)}"
+            auth = f"{escape_latex_text(p.authority_id)} ({escape_latex_text(p.authority_section)})"
             cit = f"\\cite{{{p.citation_key}}}" if p.citation_key else "--"
-            lines.append(f"    {_esc(p.plain_meaning)} & {val_unit} & {auth} & {cit} \\\\")
+            lines.append(f"    {escape_latex_text(p.plain_meaning)} & {val_unit} & {auth} & {cit} \\\\")
         lines.extend(["    \\bottomrule", "  \\end{tabular}", "\\end{table}", ""])
         return "\n".join(lines)

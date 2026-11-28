@@ -16,27 +16,31 @@ from wannado.wce.workspace.link_level_phy import (
     EstimatorType,
     ModulationOrder,
     _extract_mimo_channel_tensor,
+    _linear_receiver,
     build_qam_constellation,
 )
 
 # 3GPP TS 38.214 Table 5.1.3.1-2 (256QAM MCS Index Table 2 — representative subset covering QPSK..256QAM)
 NR_MCS_TABLE_256QAM: tuple[dict[str, Any], ...] = (
-    {"mcs_index": 0, "modulation": "QPSK", "mod_order": 2, "target_code_rate": 1 / 3, "se": 0.67, "min_sinr_db": -1.5},
-    {"mcs_index": 2, "modulation": "QPSK", "mod_order": 2, "target_code_rate": 1 / 2, "se": 1.00, "min_sinr_db": 1.5},
-    {"mcs_index": 4, "modulation": "QPSK", "mod_order": 2, "target_code_rate": 2 / 3, "se": 1.33, "min_sinr_db": 4.2},
-    {"mcs_index": 7, "modulation": "16QAM", "mod_order": 4, "target_code_rate": 1 / 2, "se": 2.00, "min_sinr_db": 7.2},
-    {"mcs_index": 9, "modulation": "16QAM", "mod_order": 4, "target_code_rate": 2 / 3, "se": 2.67, "min_sinr_db": 10.2},
-    {"mcs_index": 12, "modulation": "64QAM", "mod_order": 6, "target_code_rate": 1 / 2, "se": 3.00, "min_sinr_db": 12.8},
-    {"mcs_index": 15, "modulation": "64QAM", "mod_order": 6, "target_code_rate": 2 / 3, "se": 4.00, "min_sinr_db": 15.8},
-    {"mcs_index": 18, "modulation": "64QAM", "mod_order": 6, "target_code_rate": 3 / 4, "se": 4.50, "min_sinr_db": 18.2},
-    {"mcs_index": 21, "modulation": "256QAM", "mod_order": 8, "target_code_rate": 2 / 3, "se": 5.33, "min_sinr_db": 21.0},
-    {"mcs_index": 24, "modulation": "256QAM", "mod_order": 8, "target_code_rate": 3 / 4, "se": 6.00, "min_sinr_db": 23.8},
-    {"mcs_index": 27, "modulation": "256QAM", "mod_order": 8, "target_code_rate": 5 / 6, "se": 6.67, "min_sinr_db": 26.8},
+    {"mcs_index": 0, "modulation": "QPSK", "mod_order": 2, "target_code_rate": 120 / 1024, "se": 0.2344, "min_sinr_db": -1.5},
+    {"mcs_index": 2, "modulation": "QPSK", "mod_order": 2, "target_code_rate": 308 / 1024, "se": 0.6016, "min_sinr_db": 1.5},
+    {"mcs_index": 4, "modulation": "QPSK", "mod_order": 2, "target_code_rate": 602 / 1024, "se": 1.1758, "min_sinr_db": 4.2},
+    {"mcs_index": 7, "modulation": "16QAM", "mod_order": 4, "target_code_rate": 490 / 1024, "se": 1.9141, "min_sinr_db": 7.2},
+    {"mcs_index": 9, "modulation": "16QAM", "mod_order": 4, "target_code_rate": 616 / 1024, "se": 2.4062, "min_sinr_db": 10.2},
+    {"mcs_index": 12, "modulation": "64QAM", "mod_order": 6, "target_code_rate": 517 / 1024, "se": 3.0293, "min_sinr_db": 12.8},
+    {"mcs_index": 15, "modulation": "64QAM", "mod_order": 6, "target_code_rate": 666 / 1024, "se": 3.9023, "min_sinr_db": 15.8},
+    {"mcs_index": 18, "modulation": "64QAM", "mod_order": 6, "target_code_rate": 822 / 1024, "se": 4.8164, "min_sinr_db": 18.2},
+    {"mcs_index": 21, "modulation": "256QAM", "mod_order": 8, "target_code_rate": 711 / 1024, "se": 5.5547, "min_sinr_db": 21.0},
+    {"mcs_index": 24, "modulation": "256QAM", "mod_order": 8, "target_code_rate": 841 / 1024, "se": 6.5703, "min_sinr_db": 23.8},
+    {"mcs_index": 27, "modulation": "256QAM", "mod_order": 8, "target_code_rate": 948 / 1024, "se": 7.4062, "min_sinr_db": 26.8},
 )
 
 
 def select_nr_mcs_from_sinr(effective_sinr_db: float, *, target_bler: float = 0.1) -> dict[str, Any]:
     """Select the highest 3GPP TS 38.214 Table 5.1.3.1-2 MCS meeting the SINR margin."""
+    if not math.isfinite(effective_sinr_db) or not 0 < target_bler < 1:
+        raise ValueError("Expected finite SINR and a target BLER strictly between zero and one.")
+    # The thresholds are implementation assumptions; TS 38.214 specifies Qm and R.
     # Stricter BLER target (<10%) shifts required SINR margin slightly higher
     margin_db = max(0.0, 1.5 * math.log10(0.1 / max(min(float(target_bler), 0.5), 1e-4)))
     eff = float(effective_sinr_db) - margin_db
@@ -143,7 +147,7 @@ def _build_qc_mother_graph(
     return h_u, h_p, h_full
 
 
-_QC_CACHE: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+_QC_CACHE: dict[tuple[int, int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
 class QCLDPCCodec:
@@ -164,7 +168,7 @@ class QCLDPCCodec:
         self.m_parity = self.m_blocks * self.z_lift
         self.n_mother = self.k_info + self.m_parity
 
-        key = (self.k_blocks, self.m_blocks, self.z_lift)
+        key = (self.k_blocks, self.m_blocks, self.z_lift, seed)
         if key not in _QC_CACHE:
             _QC_CACHE[key] = _build_qc_mother_graph(
                 k_blocks=self.k_blocks,
@@ -232,17 +236,17 @@ class QCLDPCCodec:
         Natural sequential parity ordering ensures every active dual-diagonal check row ``0..b``
         is 100% closed without hanging punctured nodes, while HARQ IR RV1..RV3 unlock deeper parity blocks.
         """
-        r = min(max(float(code_rate), 1.0 / 3.0), 0.90)
-        n_target = max(self.k_info + max(8, self.z_lift // 2), min(self.n_mother, round(self.k_info / r)))
-        n_par_target = n_target - self.k_info
-
-        if rv_index == 0:
-            return np.arange(n_target, dtype=np.int64)
-        # Subsequent HARQ Incremental Redundancy transmissions send fresh parity segments first, then chase-wrap
-        par_all = np.arange(self.k_info, self.n_mother, dtype=np.int64)
-        start_par = (n_par_target + (rv_index - 1) * max(self.z_lift, n_par_target)) % self.m_parity
-        rolled = np.roll(par_all, -start_par)
-        return rolled[: max(self.z_lift, n_par_target)]
+        r = float(code_rate)
+        if not math.isfinite(r) or not 0 < r <= 1 or rv_index < 0:
+            raise ValueError("Expected a finite code rate in (0, 1] and a nonnegative redundancy version.")
+        length = round(self.k_info / r)
+        start = 0
+        if rv_index:
+            # Begin each subsequent RV in the parity part; wrap the whole
+            # mother code so every transmission carries the same coded bit budget.
+            n_parity_sent = max(0, length - self.k_info)
+            start = self.k_info + (rv_index * n_parity_sent) % self.m_parity
+        return (start + np.arange(length, dtype=np.int64)) % self.n_mother
 
     @torch.no_grad()
     def decode_min_sum(
@@ -263,12 +267,9 @@ class QCLDPCCodec:
         h_full = t["h_full"]
         d_arange = t["d_arange"]
 
-        # Active check rows are those whose diagonal parity variable was observed (handles rate-matched puncturing)
-        observed_par = torch.any(llr[:, self.k_info :].abs() > 1e-9, dim=0)
-        active_rows = torch.nonzero(observed_par, as_tuple=False).reshape(-1)
-        if active_rows.numel() == 0:
-            active_rows = torch.arange(self.m_parity, device=dev, dtype=torch.long)
-
+        # Puncturing erases observations, not parity-check equations.
+        converged = torch.zeros(b_size, dtype=torch.bool, device=dev)
+        saved = torch.zeros_like(llr, dtype=torch.int64)
         q_edge = llr[:, edge_v].clone()  # (B, E)
         r_edge = torch.zeros_like(q_edge)
         total_llr = llr.clone()
@@ -301,15 +302,18 @@ class QCLDPCCodec:
 
             hard = (total_llr < 0.0).to(torch.int64)
             synd = (
-                torch.matmul(hard.to(torch.float32), h_full[active_rows].to(torch.float32).t()).to(torch.int64)
+                torch.matmul(hard.to(torch.float32), h_full.to(torch.float32).t()).to(torch.int64)
                 & 1
             )
-            if not bool(synd.any().item()):
-                return hard.to(torch.int8), hard[:, : self.k_info].to(torch.int8)
+            clean = ~synd.any(dim=1)
+            saved = torch.where((clean & ~converged).unsqueeze(1), hard, saved)
+            converged |= clean
+            if bool(converged.all().item()):
+                break
 
             q_edge = total_llr[:, edge_v] - r_edge
 
-        hard = (total_llr < 0.0).to(torch.int64)
+        hard = torch.where(converged.unsqueeze(1), saved, (total_llr < 0.0).to(torch.int64))
         return hard.to(torch.int8), hard[:, : self.k_info].to(torch.int8)
 
 
@@ -369,7 +373,7 @@ def _transmit_qam_2d_slot(
         pilot_mask[pilot_sc, sym_s] = True
     data_rc = np.argwhere(~pilot_mask)  # (N_data_re, 2)
     if data_rc.shape[0] == 0:
-        data_rc = np.argwhere(np.ones((n_sc, n_sym), dtype=bool))
+        raise ValueError("DMRS occupies every resource element; no data RE remains.")
 
     n_re_slot = int(data_rc.shape[0])
     n_bits_tx = int(tx_bits_np.shape[1])
@@ -395,8 +399,8 @@ def _transmit_qam_2d_slot(
 
     # Wideband unitary eigenbeamforming precoder when Nt > n_streams
     if n_tx > n_streams:
-        h_mat = h_slot.permute(0, 3, 4, 1, 2)  # (B, Nsc, T, Nr, Nt)
-        gram_wb = torch.mean(torch.matmul(h_mat.conj().transpose(-1, -2), h_mat), dim=(1, 2))
+        h_mat = h_slot[..., 0].permute(0, 3, 1, 2)  # CSI available before transmission
+        gram_wb = (h_mat.mH @ h_mat).mean(dim=1)
         _, eigvecs = torch.linalg.eigh(gram_wb.cpu())
         v_wb = eigvecs[..., -n_streams:].to(device=dev, dtype=torch.complex64)
         h_eff_grid = torch.einsum("bnmft,bms->bnsft", h_slot, v_wb)  # (B, Nr, Ns, Nsc, T)
@@ -478,17 +482,8 @@ def _transmit_qam_2d_slot(
         x_hat = torch.sum(hv.conj() * y_rx, dim=-1, keepdim=True) / hn2
         post_sinr = (hn2 / max(noise_var_rx, 1e-12)).clamp(min=1e-6, max=1e6)
     else:
-        gram = torch.matmul(h_eff.conj().transpose(-1, -2), h_eff)
-        reg = noise_var_rx if equalizer == "mmse" else 1e-6
-        eye = torch.eye(n_streams, device=dev, dtype=torch.complex64).view(1, 1, n_streams, n_streams)
-        w_eq = torch.matmul(torch.linalg.inv(gram + reg * eye), h_eff.conj().transpose(-1, -2))
-        x_raw = torch.matmul(w_eq, y_rx.unsqueeze(-1)).squeeze(-1)
-        wh = torch.matmul(w_eq, h_eff)
-        diag_gain = torch.diagonal(wh, dim1=-2, dim2=-1).real.clamp(min=1e-5)
-        x_hat = x_raw / diag_gain
-        interf_p = torch.sum((wh - torch.diag_embed(torch.diagonal(wh, dim1=-2, dim2=-1))).abs().pow(2), dim=-1)
-        noise_enh = noise_var_rx * torch.sum(w_eq.abs().pow(2), dim=-1)
-        post_sinr = (diag_gain.pow(2) / (interf_p + noise_enh).clamp(min=1e-12)).clamp(min=1e-6, max=1e6)
+        w_eq, post_sinr = _linear_receiver(h_eff, noise_var_rx, equalizer)
+        x_hat = (w_eq @ y_rx.unsqueeze(-1)).squeeze(-1)
 
     evm_pct = 100.0 * math.sqrt(max(float(torch.mean((x_hat - x_grid).abs().pow(2)).item()), 0.0))
     x_flat = x_hat.reshape(b_size, pad_syms)
@@ -526,6 +521,12 @@ def evaluate_harq_amc_link(
 ) -> HARQAMCResult:
     """Evaluate 3GPP-style 2D-DMRS OFDM-MIMO link with TS 38.214 AMC, QC-LDPC, and HARQ Chase/IR combining."""
     t0 = time.perf_counter()
+    if min(num_blocks, num_subcarriers, num_symbols, max_harq_tx) < 1:
+        raise ValueError("HARQ block, grid and transmission counts must be positive.")
+    if not dmrs_symbol_indices or not math.isfinite(snr_db) or not 0 < target_bler < 1:
+        raise ValueError("Expected DMRS symbols, finite SNR and a target BLER strictly between 0 and 1.")
+    if harq_mode not in {"ir", "chase"} or equalizer not in {"zf", "mmse", "mrc"} or estimator not in {"ls", "lmmse", "genie"}:
+        raise ValueError("Unrecognized HARQ mode, equalizer or channel estimator.")
     set_global_seed(seed)
     dev = resolve_device(device)
 
@@ -571,12 +572,19 @@ def evaluate_harq_amc_link(
         h5 = (h4.unsqueeze(-1) * rot).to(torch.complex64)
 
     n_streams = 1 if equalizer == "mrc" else min(int(h5.shape[1]), int(h5.shape[2]))
-    # Array gain boosts effective post-combining SINR for TS 38.214 outer-loop MCS selection
-    eff_sinr_est_db = float(snr_db) + 10.0 * math.log10(max(float(h5.shape[1] * h5.shape[2]) / max(n_streams, 1), 1.0))
     if mcs_index is not None:
         by_idx = {int(r["mcs_index"]): dict(r) for r in NR_MCS_TABLE_256QAM}
-        mcs = by_idx.get(int(mcs_index), select_nr_mcs_from_sinr(eff_sinr_est_db, target_bler=target_bler))
+        if mcs_index not in by_idx:
+            raise ValueError(f"Unsupported MCS index {mcs_index}; supported indices: {sorted(by_idx)}.")
+        mcs = by_idx[mcs_index]
     else:
+        # Select from the first available CSI epoch. Average per-mode mutual information
+        # across tones to obtain an effective AWGN SINR for the heuristic thresholds.
+        first_csi = h5[..., 0].permute(0, 3, 1, 2)
+        singular = torch.linalg.svdvals(first_csi.cpu() if dev.type == "mps" else first_csi)[..., :n_streams]
+        mode_snr = singular.square().to(torch.float64) * (10.0 ** (snr_db / 10.0) / n_streams)
+        equivalent = torch.expm1(torch.log1p(mode_snr).mean()).item()
+        eff_sinr_est_db = 10.0 * math.log10(max(equivalent, 1e-30))
         mcs = select_nr_mcs_from_sinr(eff_sinr_est_db, target_bler=target_bler)
 
     modulation: ModulationOrder = mcs["modulation"]
@@ -614,9 +622,6 @@ def evaluate_harq_amc_link(
                 h5_slots[active_idx, :, :, :, s0 : s0 + 1] * (1.0 - w_sym)
                 + h5_slots[active_idx, :, :, :, s1 : s1 + 1] * w_sym
             ).to(torch.complex64)
-            pow_tx = float(torch.mean(h_slot_tx.abs().pow(2)).item())
-            if pow_tx > 1e-12:
-                h_slot_tx = (h_slot_tx / math.sqrt(pow_tx)).to(torch.complex64)
         else:
             h_slot_tx = h5[active_idx]
         llrs_rx, csi_nmse_db, evm_pct = _transmit_qam_2d_slot(
@@ -634,7 +639,7 @@ def evaluate_harq_amc_link(
         evm_list.append(evm_pct)
 
         # Accumulate soft LLRs across HARQ transmissions (Chase combining OR Incremental Redundancy)
-        llr_buffer[active_idx[:, None], pos_t[None, :]] += llrs_rx
+        llr_buffer[active_idx] = llr_buffer[active_idx].scatter_add(1, pos_t.expand_as(llrs_rx), llrs_rx)
         tx_counts[active_idx] += 1
 
         _, info_hat_sub = codec.decode_min_sum(llr_buffer[active_idx])
@@ -650,8 +655,14 @@ def evaluate_harq_amc_link(
     mean_tx = float(tx_counts.float().mean().item())
 
     bps = {"QPSK": 2, "16QAM": 4, "64QAM": 6, "256QAM": 8}[modulation]
-    overhead_ok = (max(1, num_symbols - len(dmrs_symbol_indices)) / float(max(1, num_symbols)))
-    eff_tp = float(n_streams * bps * code_rate * max(0.0, 1.0 - residual_bler) * overhead_ok / max(mean_tx, 1.0))
+    # Spectral efficiency for packed blocks, including the actual pilot comb and
+    # symbol packing. The educational simulator does not transmit a full NR TBS.
+    pilot_symbols = {min(max(0, int(i)), num_symbols - 1) for i in dmrs_symbol_indices}
+    pilot_tones = len(range(0, num_subcarriers, max(2, int(pilot_spacing))))
+    data_fraction = 1.0 - len(pilot_symbols) * pilot_tones / (num_symbols * num_subcarriers)
+    encoded_length = len(codec.select_rate_matched_positions(code_rate))
+    data_uses = math.ceil(encoded_length / (bps * n_streams))
+    eff_tp = codec.k_info / data_uses * data_fraction * (1.0 - residual_bler) / mean_tx
 
     return HARQAMCResult(
         snr_db=float(snr_db),

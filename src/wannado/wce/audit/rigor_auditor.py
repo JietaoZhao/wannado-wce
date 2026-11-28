@@ -1,6 +1,6 @@
 """Stage 3: Wireless Physical Consistency & Statistical Rigor Auditor.
 
-Automatically catches 7 fatal wireless communication experimental traps:
+Checks ten physical, statistical and provenance conditions:
 1. Channel power normalization drift (unnormalized H inflating SNR artificially).
 2. SNR / thermal noise unit mismatch (dB vs linear confusion or non-finite values).
 3. Genie / future CSI leakage into causal estimators or schedulers.
@@ -8,6 +8,9 @@ Automatically catches 7 fatal wireless communication experimental traps:
 5. Passive RIS energy conservation violation (|phi_m| > 1 without active amplifier noise model).
 6. Far-field planar-wave assumption inside the near-field Rayleigh distance Z_R = 2D^2 / lambda.
 7. Single-seed survivorship risk or omission of classical analytical baselines.
+8. Cross-seed variance of stochastic measurements.
+9. RIS quantization and array aperture consistency.
+10. Uniqueness and citation coverage of Table I parameters.
 """
 
 from __future__ import annotations
@@ -48,10 +51,10 @@ class RigorAuditReport:
     def format_report(self) -> str:
         verdict = "PASS (Physically Consistent & Multi-Seed Verified)" if self.passed else "WARNING (Physical / Statistical Trap Detected)"
         lines = [f"[wannado.wce Rigor Audit: {verdict}]"]
-        if self.primary_metric_name:
+        if self.primary_metric_name and {'mean', 'std', 'iqm'} <= self.seed_stats.keys():
             lines.append(
-                f"  {self.primary_metric_name}: mean={self.seed_stats.get('mean', 0.0):.3f} ± {self.seed_stats.get('std', 0.0):.3f}, "
-                f"IQM={self.seed_stats.get('iqm', 0.0):.3f}"
+                f"  {self.primary_metric_name}: mean={self.seed_stats['mean']:.3f} ± {self.seed_stats['std']:.3f}, "
+                f"IQM={self.seed_stats['iqm']:.3f}"
             )
         if self.red_flags:
             lines.append("  Red Flags:")
@@ -140,8 +143,11 @@ def audit_wce_rigor(
             stochastic_keys = [k for k in seed_results[0].metrics if k not in static_constants]
             metric_name = stochastic_keys[0] if stochastic_keys else next(iter(seed_results[0].metrics.keys()))
 
-    vals = [float(r.metrics.get(metric_name, 0.0)) for r in seed_results]
-    stats = aggregate_seed_stats(vals)
+    vals = [float(r.metrics[metric_name]) for r in seed_results if metric_name in r.metrics]
+    metrics_ok = len(vals) == len(seed_results) and all(math.isfinite(v) for v in vals)
+    stats = aggregate_seed_stats(vals) if metrics_ok else {}
+    if not metrics_ok:
+        red_flags.append("missing_or_nonfinite_primary_metric")
 
     # Check 1: Channel power normalization drift (NaN-safe across all channel tensor keys)
     pow_ok = True
@@ -162,7 +168,7 @@ def audit_wce_rigor(
         recommendations.append("Ensure E[|h|^2]=1.0 per spatial entry (missing 1/sqrt(L) or 1/sqrt(2) inflates SNR artificially).")
 
     # Check 2: Unit & Noise / Finiteness consistency (inspect BOTH .real and .imag for complex tensors)
-    unit_ok = True
+    unit_ok = metrics_ok and all(math.isfinite(v) for r in seed_results for v in r.metrics.values())
     for r in seed_results:
         for v in r.tensors.values():
             if isinstance(v, torch.Tensor):
@@ -198,7 +204,7 @@ def audit_wce_rigor(
     doppler_ok = True
     for r in seed_results:
         gap = r.diagnostics.get("lag1_autocorr_gap")
-        if gap is not None and float(gap) > 0.25:
+        if gap is not None and (not math.isfinite(float(gap)) or not 0 <= float(gap) <= 0.25):
             doppler_ok = False
         if r.diagnostics.get("doppler_coherence_broken", False):
             doppler_ok = False
@@ -229,7 +235,7 @@ def audit_wce_rigor(
     for r in seed_results:
         d_min = r.diagnostics.get("min_tx_rx_distance_m")
         zr = r.diagnostics.get("rayleigh_distance_m")
-        if d_min is not None and zr is not None and float(d_min) < float(zr) and r.diagnostics.get("assumed_farfield", False):
+        if any(v is not None and (not math.isfinite(float(v)) or float(v) < 0) for v in (d_min, zr)) or d_min is not None and zr is not None and float(d_min) < float(zr) and r.diagnostics.get("assumed_farfield", False):
             nearfield_ok = False
     if wce_spec is not None:
         phys = wce_spec.derived_physics_summary()
@@ -241,9 +247,14 @@ def audit_wce_rigor(
         recommendations.append("Distance < Rayleigh distance Z_R=2D^2/lambda; switch to spherical steering (`nearfield_xlmimo_thz`).")
 
     # Check 7: Multi-seed count, stochastic variance, & classical baseline inclusion
-    seeds_ok = len(seed_results) >= min_seeds and has_classic_baseline
+    distinct = len({r.seed for r in seed_results})
+    if min_seeds < 1:
+        raise ValueError("min_seeds must be positive.")
+    seeds_ok = distinct == len(seed_results) and distinct >= min_seeds and has_classic_baseline
+    if distinct != len(seed_results):
+        red_flags.append("duplicate_seed_evidence")
     checks["multi_seed_and_baseline_ok"] = seeds_ok
-    if len(seed_results) < min_seeds:
+    if distinct < min_seeds:
         red_flags.append("single_seed_survivorship_risk")
         recommendations.append(f"Run at least {min_seeds} seeds to compute statistically sound IQM & mean ± std.")
     if not has_classic_baseline:
@@ -253,10 +264,10 @@ def audit_wce_rigor(
     analytic_whitelist = {"shannon_capacity_mbps", "fbl_achievable_rate_bps_hz", "los_power_fraction"}
     is_analytic = (
         metric_name in analytic_whitelist
-        or any(r.diagnostics.get("is_deterministic_analytic", False) for r in seed_results)
+        or all(r.diagnostics.get("is_deterministic_analytic", False) for r in seed_results)
     )
     stochastic_ok = True
-    if len(seed_results) >= 2 and not is_analytic and stats.get("std", 0.0) <= 1e-12:
+    if metrics_ok and len(seed_results) >= 2 and not is_analytic and stats.get("std", 0.0) <= 1e-12:
         stochastic_ok = False
         red_flags.append("zero_variance_deterministic_metric")
         recommendations.append(

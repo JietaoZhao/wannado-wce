@@ -11,7 +11,7 @@ import torch
 from wannado.wce.core.geometry import upa_farfield_steering
 from wannado.wce.core.units import doppler_max_hz
 from wannado.wce.core.utils import resolve_device, set_global_seed
-from wannado.wce.standards.gpp_38901 import CDL_PROFILES
+from wannado.wce.standards.gpp_38901 import CDL_PROFILES, CDL_RAY_OFFSETS, validate_tr38901_carrier
 from wannado.wce.standards.gpp_extensions import get_nr_numerology
 
 # TR 38.901 Clause 7.4.4 / Table 7.5-6 shadow-fading & spatial consistency decorrelation distances (m)
@@ -26,28 +26,28 @@ TR38901_DECORR_DIST_M: dict[str, float] = {
 # Authentic TR 38.901 Tables 7.7.1-1..5 zenith departure/arrival angles (ZOD/ZOA), XPR (dB), and cluster angular spreads
 CDL_3D_PARAMS: dict[str, dict[str, Any]] = {
     "CDL-A": {
-        "zod_deg": np.array([97.2, 98.6, 98.6, 98.6, 100.8, 100.8, 100.8, 118.4, 96.4, 98.2, 106.7, 94.0, 99.6, 95.3, 98.8, 93.4, 94.3, 102.0, 100.3, 104.2, 107.1, 104.5, 91.6]),
-        "zoa_deg": np.array([81.5, 74.6, 74.6, 74.6, 73.1, 73.1, 73.1, 68.4, 82.5, 78.6, 65.4, 72.1, 80.7, 79.9, 77.6, 76.2, 74.2, 69.8, 72.8, 69.9, 70.1, 75.0, 81.9]),
+        "zod_deg": np.array([50.2, 93.2, 93.2, 93.2, 122.0, 122.0, 122.0, 150.2, 55.2, 26.4, 126.4, 171.6, 151.4, 157.2, 47.2, 40.4, 43.3, 161.8, 10.8, 16.7, 171.7, 22.7, 144.9]),
+        "zoa_deg": np.array([125.4, 91.3, 91.3, 91.3, 94.0, 94.0, 94.0, 47.1, 56.0, 30.1, 58.8, 26.0, 49.2, 143.1, 117.4, 122.7, 123.2, 32.6, 27.2, 15.2, 146.0, 150.7, 156.1]),
         "c_asd_deg": 5.0, "c_asa_deg": 11.0, "c_zsd_deg": 3.0, "c_zsa_deg": 3.0, "xpr_db": 10.0,
     },
     "CDL-B": {
-        "zod_deg": np.array([96.6, 96.6, 96.6, 101.0, 99.7, 99.5, 99.5, 99.5, 100.1, 102.3, 97.6, 101.6, 103.5, 97.3, 98.4, 99.9, 101.4, 100.2, 97.7, 102.7, 101.3, 98.9, 98.2]),
-        "zoa_deg": np.array([82.0, 82.0, 82.0, 74.5, 75.8, 75.5, 75.5, 75.5, 78.4, 72.8, 80.1, 74.3, 71.9, 79.1, 77.9, 76.5, 73.6, 76.8, 80.5, 73.4, 75.2, 78.9, 79.8]),
+        "zod_deg": np.array([105.8, 105.8, 105.8, 115.3, 119.3, 103.2, 103.2, 103.2, 118.2, 102.0, 100.4, 98.3, 103.4, 102.5, 101.4, 103.0, 100.0, 115.2, 100.5, 119.6, 118.7, 117.8, 115.7]),
+        "zoa_deg": np.array([78.9, 78.9, 78.9, 63.3, 59.9, 67.5, 67.5, 67.5, 82.6, 66.3, 61.6, 58.0, 78.2, 82.0, 62.4, 78.0, 60.9, 82.9, 60.8, 57.3, 59.9, 60.1, 62.3]),
         "c_asd_deg": 10.0, "c_asa_deg": 22.0, "c_zsd_deg": 3.0, "c_zsa_deg": 7.0, "xpr_db": 8.0,
     },
     "CDL-C": {
-        "zod_deg": np.array([97.6, 98.6, 98.6, 98.6, 100.6, 99.2, 99.2, 99.2, 97.2, 99.0, 97.7, 101.4, 98.5, 99.2, 101.3, 102.9, 102.8, 102.1, 101.2, 103.4, 103.7, 103.1, 104.7, 104.2]),
-        "zoa_deg": np.array([80.4, 78.4, 78.4, 78.4, 76.5, 77.7, 77.7, 77.7, 78.8, 77.2, 79.0, 75.5, 77.8, 77.0, 75.3, 74.1, 74.3, 74.8, 75.4, 73.6, 73.4, 73.9, 72.7, 73.0]),
+        "zod_deg": np.array([97.2, 98.6, 98.6, 98.6, 100.6, 99.2, 99.2, 99.2, 105.2, 95.3, 106.1, 93.5, 103.7, 104.2, 93.0, 104.2, 94.9, 93.1, 92.2, 106.7, 93.0, 92.9, 105.2, 107.8]),
+        "zoa_deg": np.array([87.6, 72.1, 72.1, 72.1, 70.1, 75.3, 75.3, 75.3, 67.4, 63.8, 71.4, 60.5, 90.6, 60.1, 61.0, 100.7, 62.3, 66.7, 52.9, 61.8, 51.9, 61.7, 58.0, 57.0]),
         "c_asd_deg": 2.0, "c_asa_deg": 15.0, "c_zsd_deg": 3.0, "c_zsa_deg": 7.0, "xpr_db": 7.0,
     },
     "CDL-D": {
-        "zod_deg": np.array([98.0, 98.0, 101.5, 101.5, 101.5, 102.5, 102.5, 102.5, 101.2, 105.0, 106.5, 107.1, 108.5, 107.0]),
-        "zoa_deg": np.array([82.0, 82.0, 78.5, 78.5, 78.5, 77.5, 77.5, 77.5, 78.8, 75.0, 73.5, 72.9, 71.5, 73.0]),
-        "c_asd_deg": 5.0, "c_asa_deg": 8.0, "c_zsd_deg": 3.0, "c_zsa_deg": 3.0, "xpr_db": 9.0,
+        "zod_deg": np.array([98.5, 98.5, 85.5, 85.5, 85.5, 97.5, 97.5, 97.5, 98.5, 88.4, 91.3, 103.8, 80.3, 86.5]),
+        "zoa_deg": np.array([81.5, 81.5, 86.9, 86.9, 86.9, 79.4, 79.4, 79.4, 78.2, 73.6, 78.3, 87.0, 70.6, 72.9]),
+        "c_asd_deg": 5.0, "c_asa_deg": 8.0, "c_zsd_deg": 3.0, "c_zsa_deg": 3.0, "xpr_db": 11.0,
     },
     "CDL-E": {
-        "zod_deg": np.array([99.6, 99.6, 100.8, 100.8, 100.8, 103.0, 103.2, 101.6, 101.6, 101.6, 104.5, 105.5, 106.1, 108.4, 109.1]),
-        "zoa_deg": np.array([80.4, 80.4, 79.2, 79.2, 79.2, 77.0, 76.8, 78.4, 78.4, 78.4, 75.5, 74.5, 73.9, 71.6, 70.9]),
+        "zod_deg": np.array([99.6, 99.6, 104.2, 104.2, 104.2, 99.4, 100.8, 98.8, 98.8, 98.8, 100.8, 96.4, 98.9, 95.6, 104.6]),
+        "zoa_deg": np.array([80.4, 80.4, 80.4, 80.4, 80.4, 80.8, 86.3, 82.7, 82.7, 82.7, 82.9, 88.0, 81.0, 88.6, 78.3]),
         "c_asd_deg": 5.0, "c_asa_deg": 11.0, "c_zsd_deg": 3.0, "c_zsa_deg": 7.0, "xpr_db": 8.0,
     },
 }
@@ -122,12 +122,14 @@ def generate_tr38901_3d_dualpol_channel(
 ) -> dict[str, Any]:
     """Generate a 3GPP TR 38.901 3D Dual-Polarized Directional UPA CDL MIMO-OFDM channel tensor.
 
+    Speed denotes horizontal UE motion along azimuth zero (the horizontal panel normal).
     Produces normalized ``h_freq`` of shape ``(B, Nr_tot, Nt_tot, Nsc, T)`` where
     ``Nt_tot = (2 if dual_pol else 1) * tx_panel[0] * tx_panel[1]``.
     """
     if profile not in CDL_PROFILES:
         raise ValueError(f"Unsupported CDL profile '{profile}'. Choose from {sorted(CDL_PROFILES.keys())}.")
 
+    validate_tr38901_carrier(fc_ghz)
     set_global_seed(seed)
     dev = resolve_device(device)
     prof = CDL_PROFILES[profile]
@@ -146,22 +148,28 @@ def generate_tr38901_3d_dualpol_channel(
 
     aod0 = torch.as_tensor(prof["aod_deg"], device=dev, dtype=torch.float32)
     aoa0 = torch.as_tensor(prof["aoa_deg"], device=dev, dtype=torch.float32)
-    # Match cluster count seamlessly if CDL_3D_PARAMS matches CDL_PROFILES length (truncate/pad safely if needed)
-    zod_raw = p3d["zod_deg"][:n_clusters]
-    zoa_raw = p3d["zoa_deg"][:n_clusters]
-    if zod_raw.size < n_clusters:
-        zod_raw = np.resize(zod_raw, n_clusters)
-        zoa_raw = np.resize(zoa_raw, n_clusters)
-    zod0 = torch.as_tensor(zod_raw, device=dev, dtype=torch.float32)
-    zoa0 = torch.as_tensor(zoa_raw, device=dev, dtype=torch.float32)
+    zod0 = torch.as_tensor(p3d["zod_deg"], device=dev, dtype=torch.float32)
+    zoa0 = torch.as_tensor(p3d["zoa_deg"], device=dev, dtype=torch.float32)
+    if any(angles.shape != delays_sec.shape for angles in (aod0, aoa0, zod0, zoa0)):
+        raise ValueError("Every CDL cluster requires one centre angle in each dimension.")
 
-    # Expand clusters into 8 sub-rays across cluster ASD / ASA / ZSD / ZSA (TR 38.901 Table 7.5-3 basis offsets)
-    n_sub = 8
-    ray_offsets = torch.linspace(-1.2, 1.2, n_sub, device=dev, dtype=torch.float32)
-    sub_aod = aod0.unsqueeze(-1) + ray_offsets * float(p3d["c_asd_deg"])  # (L, M)
-    sub_aoa = aoa0.unsqueeze(-1) + ray_offsets * float(p3d["c_asa_deg"])
-    sub_zod = torch.clamp(zod0.unsqueeze(-1) + ray_offsets * float(p3d["c_zsd_deg"]), 5.0, 175.0)
-    sub_zoa = torch.clamp(zoa0.unsqueeze(-1) + ray_offsets * float(p3d["c_zsa_deg"]), 5.0, 175.0)
+    # TR 38.901 Table 7.5-3, with independent angle coupling per cluster (Step 8).
+    offsets = torch.tensor(CDL_RAY_OFFSETS, device=dev)
+    n_sub = offsets.numel()
+
+    def ray_angles(centres: torch.Tensor, spread: str, *, shuffle: bool = True) -> torch.Tensor:
+        pairing = offsets.expand(n_clusters, -1)
+        if shuffle:
+            pairing = offsets[torch.rand((n_clusters, n_sub), device=dev).argsort(dim=1)]
+        angles = centres[:, None] + pairing * float(p3d[spread])
+        if has_los:
+            angles[0] = centres[0]
+        return angles
+
+    sub_aod = ray_angles(aod0, "c_asd_deg", shuffle=False)
+    sub_aoa = ray_angles(aoa0, "c_asa_deg")
+    sub_zod = 180 - ((ray_angles(zod0, "c_zsd_deg") % 360) - 180).abs()
+    sub_zoa = 180 - ((ray_angles(zoa0, "c_zsa_deg") % 360) - 180).abs()
 
     tx_nx, tx_ny = max(1, int(tx_panel[0])), max(1, int(tx_panel[1]))
     rx_nx, rx_ny = max(1, int(rx_panel[0])), max(1, int(rx_panel[1]))
@@ -187,14 +195,20 @@ def generate_tr38901_3d_dualpol_channel(
     pol_mat = pol_mat * pol_amp.view(1, 1, 1, 2, 2)
 
     if has_los:
-        # LoS ray (cluster 0) is purely co-polarized along diagonal without cross-pol XPR leakage
-        pol_mat[:, 0, :, 0, 1] = 0.0
-        pol_mat[:, 0, :, 1, 0] = 0.0
-        phi_los = torch.rand((batch_size, 1), device=dev) * (2.0 * math.pi)
-        pol_mat[:, 0, :, 0, 0] = torch.complex(torch.cos(phi_los), torch.sin(phi_los))
-        pol_mat[:, 0, :, 1, 1] = -pol_mat[:, 0, :, 0, 0]
+        # A single specular path has full tap amplitude. The later diffuse-ray
+        # sum applies 1/sqrt(M), so compensate that factor on this one entry.
+        pol_mat[:, 0] = 0
+        phase = torch.rand(batch_size, device=dev) * (2.0 * math.pi)
+        pol_mat[:, 0, 0, 0, 0] = torch.polar(torch.full_like(phase, math.sqrt(n_sub)), phase)
+        pol_mat[:, 0, 0, 1, 1] = -pol_mat[:, 0, 0, 0, 0]
 
-    # Assemble polarization-combined spatial tensor (B, L, n_pol_rx, N_rx_el, n_pol_tx, N_tx_el)
+    # Eq. (7.5-22): ray arrival direction dotted with horizontal UE velocity.
+    fd = doppler_max_hz(speed_mps, fc_ghz * 1e9)
+    t_grid = torch.arange(num_slots, device=dev, dtype=torch.float32) * slot_sec
+    ray_fd = fd * torch.sin(torch.deg2rad(sub_zoa)) * torch.cos(torch.deg2rad(sub_aoa))
+    phase_t = 2 * math.pi * ray_fd[:, :, None] * t_grid
+    time_response = torch.polar(torch.ones_like(phase_t), phase_t)
+
     spatial_blocks: list[torch.Tensor] = []
     for q_idx in range(n_pol):
         f_rx_th, f_rx_ph = rx_fields[q_idx]  # (L, M)
@@ -209,23 +223,16 @@ def generate_tr38901_3d_dualpol_channel(
                 + f_rx_ph * pol_mat[..., 1, 1] * f_tx_ph
             )  # (B, L, M)
             ray_sum = (1.0 / math.sqrt(n_sub)) * math.sqrt(n_rx_el * n_tx_el) * torch.einsum(
-                "blm,lmn,lmk->blnk", c_pq, a_rx, a_tx.conj()
+                "blm,lmn,lmk,lmt->blnkt", c_pq, a_rx, a_tx.conj(), time_response
             )
-            row_blocks.append(ray_sum * torch.sqrt(p_lin).view(1, n_clusters, 1, 1))
-        spatial_blocks.append(torch.cat(row_blocks, dim=-1))  # (B, L, N_rx_el, N_tx_tot)
+            row_blocks.append(ray_sum * torch.sqrt(p_lin).view(1, n_clusters, 1, 1, 1))
+        spatial_blocks.append(torch.cat(row_blocks, dim=3))
 
-    spatial = torch.cat(spatial_blocks, dim=2)  # (B, L, N_rx_tot, N_tx_tot)
-
-    # Time-frequency phase progression from cluster Doppler & tap delays
-    fd = doppler_max_hz(speed_mps, fc_ghz * 1e9)
-    t_grid = torch.arange(num_slots, device=dev, dtype=torch.float32) * slot_sec
-    f_grid = (torch.arange(num_subcarriers, device=dev, dtype=torch.float32) - 0.5 * num_subcarriers) * scs_hz
-    sub_doppler = fd * torch.cos(torch.deg2rad(sub_aoa[:, :1].squeeze(-1)))  # (L,)
-    doppler_phase = 2.0 * math.pi * sub_doppler.view(1, n_clusters, 1, 1) * t_grid.view(1, 1, 1, num_slots)
-    freq_phase = -2.0 * math.pi * delays_sec.view(1, n_clusters, 1, 1) * f_grid.view(1, 1, num_subcarriers, 1)
-    tf_phase = torch.complex(torch.cos(freq_phase + doppler_phase), torch.sin(freq_phase + doppler_phase))
-
-    h_freq = torch.einsum("blnm,blft->bnmft", spatial, tf_phase).to(torch.complex64)
+    spatial = torch.cat(spatial_blocks, dim=2)  # (B, L, Nr, Nt, T)
+    f_grid = (torch.arange(num_subcarriers, device=dev) - num_subcarriers // 2) * scs_hz
+    phase_f = -2 * math.pi * delays_sec[:, None] * f_grid
+    frequency_response = torch.polar(torch.ones_like(phase_f), phase_f)
+    h_freq = torch.einsum("blnkt,lf->bnkft", spatial, frequency_response)
     # Normalize mean entry power to 1.0 so large-scale pathloss remains strictly orthogonal
     mean_pow = float(torch.mean(h_freq.abs().pow(2)).item())
     if mean_pow > 1e-18:
@@ -273,17 +280,31 @@ class SpatialConsistencyField:
         self._prev_coords = None
         self._prev_z = None
 
-    def sample_grid(self, coords_xy: np.ndarray, *, std: float = 1.0) -> np.ndarray:
-        """Draw spatially correlated standard-normal (or scaled) samples across N 2D/3D positions via Cholesky."""
+    @staticmethod
+    def _points(coords_xy: np.ndarray) -> np.ndarray:
         pts = np.asarray(coords_xy, dtype=np.float64)
         if pts.ndim == 1:
-            pts = pts[:, None]
-        diff = pts[:, None, :2] - pts[None, :, :2]
-        dists = np.linalg.norm(diff, axis=-1)
-        cov = np.exp(-dists / self.decorr_distance_m) + 1e-6 * np.eye(pts.shape[0])
-        chol = np.linalg.cholesky(cov)
-        w = self._rng.normal(0.0, 1.0, size=pts.shape[0])
-        return (chol @ w) * float(std)
+            pts = np.column_stack([pts, np.zeros_like(pts)])
+        if pts.ndim != 2 or pts.shape[1] not in (2, 3) or not np.isfinite(pts).all():
+            raise ValueError("Expected finite 2D or 3D coordinates.")
+        return pts[:, :2]
+
+    def _covariance(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return np.exp(-np.linalg.norm(a[:, None] - b, axis=-1) / self.decorr_distance_m)
+
+    def _draw(self, cov: np.ndarray) -> np.ndarray:
+        noise = self._rng.standard_normal(len(cov))
+        try:
+            return np.linalg.cholesky(cov) @ noise
+        except np.linalg.LinAlgError:
+            # Conditional or nearly colocated nodes can yield semidefinite covariance.
+            values, vectors = np.linalg.eigh((cov + cov.T) / 2)
+            return vectors @ (np.sqrt(np.maximum(values, 0)) * noise)
+
+    def sample_grid(self, coords_xy: np.ndarray, *, std: float = 1.0) -> np.ndarray:
+        """Draw one exponential Gaussian field, assigning identical values at coincident nodes."""
+        nodes, index = np.unique(self._points(coords_xy), axis=0, return_inverse=True)
+        return self._draw(self._covariance(nodes, nodes))[index] * float(std)
 
     def step_positions(
         self,
@@ -291,22 +312,38 @@ class SpatialConsistencyField:
         *,
         std: float | np.ndarray = 1.0,
     ) -> np.ndarray:
-        """Advance temporally-and-spatially consistent Gauss-Markov shadow fading along moving UE trajectories."""
-        pts = np.asarray(coords_xy, dtype=np.float64)
-        if pts.ndim == 1:
-            pts = np.column_stack([pts, np.zeros_like(pts)])
-
-        if self._prev_coords is None or self._prev_z is None or self._prev_coords.shape != pts.shape:
-            z = self.sample_grid(pts, std=1.0)
+        """Sample the current grid conditional on the preceding grid's shadow field."""
+        nodes, index = np.unique(self._points(coords_xy), axis=0, return_inverse=True)
+        scales = np.broadcast_to(np.asarray(std, dtype=np.float64), (len(index),))
+        if not np.isfinite(scales).all() or np.any(scales < 0):
+            raise ValueError("std must contain finite nonnegative values.")
+        previous = self._prev_coords
+        if previous is None or self._prev_z is None or not len(previous):
+            z = self._draw(self._covariance(nodes, nodes))
         else:
-            delta_d = np.linalg.norm(pts[:, :2] - self._prev_coords[:, :2], axis=-1)
-            rho = np.clip(np.exp(-delta_d / self.decorr_distance_m), 0.0, 1.0)
-            innov = self._rng.normal(0.0, 1.0, size=pts.shape[0])
-            z = rho * self._prev_z + np.sqrt(np.maximum(0.0, 1.0 - rho * rho)) * innov
+            z = np.empty(len(nodes))
+            indices = {tuple(point): i for i, point in enumerate(previous)}
+            new = []
+            for i, point in enumerate(nodes):
+                j = indices.get(tuple(point))
+                if j is None:
+                    new.append(i)
+                else:
+                    z[i] = self._prev_z[j]
+            if new:
+                unseen = nodes[new]
+                cross = self._covariance(previous, unseen)
+                covariance = self._covariance(previous, previous)
+                try:
+                    weights = np.linalg.solve(covariance, cross)
+                except np.linalg.LinAlgError:
+                    weights = np.linalg.lstsq(covariance, cross, rcond=None)[0]
+                mean = weights.T @ self._prev_z
+                z[new] = mean + self._draw(self._covariance(unseen, unseen) - cross.T @ weights)
 
-        self._prev_coords = pts.copy()
-        self._prev_z = z.copy()
-        return z * np.asarray(std, dtype=np.float64)
+        self._prev_coords = nodes
+        self._prev_z = z
+        return z[index] * scales
 
 
 __all__ = [

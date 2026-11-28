@@ -46,14 +46,21 @@ class ChannelModuleAdapter(nn.Module):
 
     def forward(self, x_tx: torch.Tensor, *, h: torch.Tensor | None = None) -> torch.Tensor:
         batch = x_tx.shape[0]
-        h_eff = h if h is not None else self.channel_sampler(batch).to(x_tx.device)
-        if h_eff.ndim == x_tx.ndim + 1 and x_tx.ndim == 2:
-            # Matrix-vector product y = H x for MIMO (B, Nr, Nt) @ (B, Nt, 1)
-            y = torch.bmm(h_eff.to(torch.complex64), x_tx.to(torch.complex64).unsqueeze(-1)).squeeze(-1)
-        elif h_eff.shape == x_tx.shape or h_eff.ndim <= x_tx.ndim:
-            y = h_eff.to(torch.complex64) * x_tx.to(torch.complex64)
+        h_eff = h if h is not None else self.channel_sampler(batch)
+        coeff = h_eff.to(device=x_tx.device, dtype=torch.complex64)
+        x = x_tx.to(torch.complex64)
+        if coeff.ndim >= 3:
+            # H[B, Nr, Nt, ...] multiplies x[B, Nt, ...] independently at every time/tone.
+            if x.ndim < 2 or coeff.shape[0] not in (1, batch) or coeff.shape[2] != x.shape[1]:
+                raise ValueError("MIMO inputs must have shapes H[B,Nr,Nt,...] and x[B,Nt,...].")
+            y = torch.einsum("brk...,bk...->br...", coeff, x)
+        elif coeff.ndim == 1 and coeff.shape[0] == batch:
+            y = coeff.reshape((batch,) + (1,) * (x.ndim - 1)) * x
+        elif coeff.ndim == 2 and x.ndim > 2:
+            shape = (coeff.shape[0],) + (1,) * (x.ndim - 2) + (coeff.shape[1],)
+            y = coeff.reshape(shape) * x
         else:
-            y = h_eff.to(torch.complex64).reshape(batch, -1)[:, : x_tx.shape[-1]] * x_tx.to(torch.complex64)
+            y = coeff * x
 
         if self.rf_impairments is not None:
             y = self.rf_impairments(y)
@@ -230,7 +237,7 @@ def adapt_external_channel_tensor(
       unit-power small-scale fading (`E[|H|^2] = 1.0`) to prevent accidental 80-120 dB SNR inflation.
     """
     if isinstance(raw_channel, torch.Tensor):
-        t = raw_channel.detach().clone()
+        t = raw_channel.clone()
     elif hasattr(raw_channel, "numpy"):
         t = torch.from_numpy(np.asarray(raw_channel.numpy()))
     else:
@@ -261,11 +268,9 @@ def adapt_external_channel_tensor(
 
     reduce_dims = tuple(range(1, t.ndim))
     sample_pow = torch.mean(t.abs().pow(2), dim=reduce_dims, keepdim=True)
-    global_pow = float(torch.mean(sample_pow).item())
-    if global_pow <= 0.0 or not np.isfinite(global_pow):
-        raise ValueError(f"Non-finite or zero external channel power ({global_pow}); cannot normalize safely.")
-    scale = torch.sqrt(sample_pow.clamp(min=1e-24))
-    h_small = t / scale
+    if sample_pow.numel() == 0 or not torch.isfinite(sample_pow).all() or (sample_pow <= 0).any():
+        raise ValueError("Cannot normalize an empty, non-finite or zero-power external channel sample.")
+    h_small = t / torch.sqrt(sample_pow)
     large_scale_power = sample_pow.reshape(t.shape[0])
     return h_small, large_scale_power
 
@@ -283,31 +288,38 @@ def verify_external_channel_adapter(
     h_t = h_tensor if isinstance(h_tensor, torch.Tensor) else torch.as_tensor(h_tensor)
     if not h_t.is_complex():
         errors.append(f"Expected complex64 channel tensor, got dtype={h_t.dtype}.")
-    if not (torch.isfinite(h_t.real).all().item() and torch.isfinite(h_t.imag).all().item()):
+    if h_t.numel() == 0:
+        errors.append("Adapted channel tensor is empty.")
+    if not torch.isfinite(h_t).all().item():
         errors.append("Adapted channel tensor contains NaN or Inf entries.")
 
-    mean_pow = float(torch.mean(h_t.abs().pow(2)).item()) if h_t.numel() > 0 else 0.0
-    if expect_normalized and not (0.5 <= mean_pow <= 1.5):
-        errors.append(
-            f"Channel power normalization drift: mean |H|^2 = {mean_pow:.4e} (expected ~1.0 in [0.5, 1.5]). "
-            "Separate large-scale pathloss via adapt_external_channel_tensor(..., strip_large_scale_gain=True)."
-        )
+    powers = h_t.detach().abs().to(torch.float32).square()
+    mean_pow = float(powers.mean().item()) if powers.numel() > 0 else 0.0
+    if h_t.ndim < 3:
+        errors.append(f"Channel tensor rank={h_t.ndim} < 3; expected (batch, num_rx, num_tx, ...).")
+    if expect_normalized and powers.numel() > 0 and h_t.ndim >= 3:
+        sample_pow = powers.reshape(h_t.shape[0], -1).mean(-1)
+        if not torch.all((sample_pow >= 0.5) & (sample_pow <= 1.5)).item():
+            errors.append(
+                f"Channel power normalization drift: per-sample mean |H|^2 outside [0.5, 1.5] "
+                f"(overall mean {mean_pow:.4e}). Separate large-scale pathloss before verification."
+            )
 
     autograd_ok = False
-    if h_t.ndim >= 3 and h_t.shape[0] >= 1 and not errors:
-        h_3d = h_t[..., 0] if h_t.ndim > 3 else h_t
-        n_tx = h_3d.shape[-1]
-        x = torch.randn((h_3d.shape[0], n_tx), dtype=torch.float32) + 1j * torch.randn((h_3d.shape[0], n_tx), dtype=torch.float32)
-        x = x.to(torch.complex64).detach().requires_grad_(True)
-        adapter = ChannelModuleAdapter(lambda b: h_3d[:b], snr_db=snr_db, add_noise=True)
-        y = adapter(x)
-        loss = torch.mean(y.abs().pow(2))
-        loss.backward()
-        autograd_ok = x.grad is not None and bool(torch.isfinite(x.grad.real).all().item())
+    if not errors:
+        h_3d = h_t.detach().reshape(*h_t.shape[:3], -1)[..., 0]
+        with torch.enable_grad():
+            x = torch.ones((h_3d.shape[0], h_3d.shape[2]), device=h_3d.device,
+                           dtype=torch.complex64, requires_grad=True)
+            adapter = ChannelModuleAdapter(lambda b: h_3d[:b], snr_db=snr_db, add_noise=False)
+            y = adapter(x)
+            # Compare a complex vector-Jacobian product with the analytic H^H v.
+            probe = torch.ones_like(y)
+            gradient, = torch.autograd.grad(y, x, grad_outputs=probe)
+            expected = (h_3d.to(torch.complex64).mH @ probe.unsqueeze(-1)).squeeze(-1)
+            autograd_ok = torch.allclose(gradient, expected) and bool(torch.isfinite(gradient).all())
         if not autograd_ok:
-            warnings.append("ChannelModuleAdapter autograd check produced None or non-finite gradients.")
-    elif h_t.ndim < 3:
-        warnings.append(f"Channel tensor rank={h_t.ndim} < 3; reshape to (batch, num_rx, num_tx) for full MIMO support.")
+            errors.append("ChannelModuleAdapter gradient differs from the finite Hermitian adjoint.")
 
     return {
         "ok": len(errors) == 0,

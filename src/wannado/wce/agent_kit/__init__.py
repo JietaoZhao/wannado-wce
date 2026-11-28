@@ -19,19 +19,30 @@ def load_skill_text() -> str:
 
 def _upsert_marked_block(target_file: Path, section_body: str) -> Path:
     """Insert or cleanly update a marked wannado-wce instruction block without overwriting user or sibling blocks."""
-    block = f"{_START_MARKER}\n{section_body.strip()}\n{_END_MARKER}\n"
-    if target_file.exists():
-        existing = target_file.read_text(encoding="utf-8")
-        if _START_MARKER in existing and _END_MARKER in existing:
-            pre, rest = existing.split(_START_MARKER, 1)
-            _, post = rest.split(_END_MARKER, 1)
-            new_text = pre + block + post.lstrip("\n")
-        else:
-            sep = "\n\n" if existing and not existing.endswith("\n\n") else ("\n" if existing and not existing.endswith("\n") else "")
-            new_text = existing + sep + block
+    existing = target_file.read_bytes() if target_file.exists() else b""
+    start, end = _START_MARKER.encode(), _END_MARKER.encode()
+    starts, ends = existing.count(start), existing.count(end)
+    # Read bytes to preserve BOMs, mixed line endings and all user-owned text.
+    if starts or ends:
+        if starts != 1 or ends != 1 or existing.index(end) < existing.index(start):
+            raise ValueError(f"Ambiguous wannado-wce markers in {target_file}.")
+        begin = existing.index(start)
+        finish = existing.index(end) + len(end)
+        original_block = existing[begin:finish]
     else:
-        new_text = block
-    target_file.write_text(new_text, encoding="utf-8")
+        original_block = existing
+    first_lf = original_block.find(b"\n")
+    newline = b"\r\n" if first_lf > 0 and original_block[first_lf - 1:first_lf] == b"\r" else b"\n"
+    body = section_body.strip().replace("\r\n", "\n").encode("utf-8").replace(b"\n", newline)
+    block = newline.join((start, body, end))
+    if starts:
+        updated = existing[:begin] + block + existing[finish:]
+    else:
+        blank_line = existing.endswith((b"\n\n", b"\r\n\r\n"))
+        sep = b"" if not existing or blank_line else newline if existing.endswith(b"\n") else newline * 2
+        updated = existing + sep + block + newline
+    if updated != existing:
+        target_file.write_bytes(updated)
     return target_file
 
 

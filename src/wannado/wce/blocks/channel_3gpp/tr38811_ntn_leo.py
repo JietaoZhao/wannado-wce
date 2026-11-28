@@ -90,6 +90,12 @@ def provision_ntn_leo_satellite(config: NTNLEOConfig | None = None, **overrides:
     cfg = config or NTNLEOConfig()
     if overrides:
         cfg = NTNLEOConfig(**{**asdict(cfg), **overrides})
+    if not 0.0 <= cfg.elevation_deg <= 90.0:
+        raise ValueError("elevation_deg must be within the visible hemisphere [0, 90].")
+    if not math.isfinite(cfg.orbit_altitude_km) or cfg.orbit_altitude_km <= 0.0:
+        raise ValueError("orbit_altitude_km must be finite and positive.")
+    if cfg.num_samples < 1:
+        raise ValueError("num_samples must be positive.")
     t0 = time.perf_counter()
     rng = set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)

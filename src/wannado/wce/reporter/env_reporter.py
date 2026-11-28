@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import importlib
 import json
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ import torch
 from wannado.wce.audit.preflight import PreflightReport, preflight_wce
 from wannado.wce.audit.rigor_auditor import RigorAuditReport, audit_wce_rigor
 from wannado.wce.blocks import BLOCK_ID_TO_RUNNER
-from wannado.wce.catalog.build_catalog import load_catalog
+from wannado.wce.catalog.build_catalog import is_classic_reference, load_catalog
 from wannado.wce.core.provenance import (
     MECHANISM_PROVENANCE,
     STANDARDS_PROVENANCE,
@@ -25,7 +26,7 @@ from wannado.wce.core.provenance import (
 )
 from wannado.wce.core.types import ParamProvenance, ProvisionResult
 from wannado.wce.core.utils import aggregate_seed_stats
-from wannado.wce.intake.spec import WCESpec
+from wannado.wce.intake.spec import WCESpec, escape_latex_text
 
 
 def export_citations(
@@ -100,7 +101,7 @@ class BlockExperimentSummary:
 
 def _write_fallback_svg(report: WCEReport, svg_path: Path) -> Path:
     """Dependency-free SVG summary bar chart fallback."""
-    entries = [(s.block_id, float(s.seed_stats.get("iqm", 0.0))) for s in report.block_summaries]
+    entries = [(s.block_id, s.seed_stats["iqm"]) for s in report.block_summaries if s.seed_stats]
     vals = [v for _, v in entries] or [0.0]
     v_min, v_max = min(0.0, min(vals)), max(1e-6, max(vals))
     span = max(1e-6, v_max - v_min)
@@ -146,19 +147,24 @@ def _generate_diagnostics_figure(report: WCEReport, out_dir: Path) -> Path:
     stds: list[float] = []
     iqms: list[float] = []
     cols: list[str] = []
+    measured: list[int] = []
     for idx, s in enumerate(report.block_summaries):
-        tag = "PASS" if (s.audit is None or s.audit.passed) else "WARN"
+        tag = "NOT RUN" if s.audit is None else "PASS" if s.audit.passed else "WARN"
         short_id = s.block_id if len(s.block_id) <= 18 else (s.block_id[:15] + "...")
         short_m = s.primary_metric_name if len(s.primary_metric_name) <= 16 else (s.primary_metric_name[:13] + "...")
         labels.append(f"{short_id}\n({short_m} | {tag})")
-        means.append(float(s.seed_stats.get("mean", 0.0)))
-        stds.append(float(s.seed_stats.get("std", 0.0)))
-        iqms.append(float(s.seed_stats.get("iqm", 0.0)))
+        if s.seed_stats:
+            measured.append(idx)
+            means.append(s.seed_stats["mean"])
+            stds.append(s.seed_stats["std"])
+            iqms.append(s.seed_stats["iqm"])
+        else:
+            labels[-1] += "\nN/A"
         cols.append("#64748b" if s.block_id in report.baseline_blocks else palette[idx % len(palette)])
 
     x = np.arange(len(labels))
-    ax_left.bar(x, means, yerr=stds, capsize=4, color=cols, alpha=0.88, edgecolor="#0f172a", linewidth=0.6)
-    ax_left.scatter(x, iqms, color="#facc15", edgecolor="#0f172a", zorder=5, s=40, label="IQM")
+    ax_left.bar(measured, means, yerr=stds, capsize=4, color=[cols[i] for i in measured], alpha=0.88, edgecolor="#0f172a", linewidth=0.6)
+    ax_left.scatter(measured, iqms, color="#facc15", edgecolor="#0f172a", zorder=5, s=40, label="IQM")
     if means and max(abs(m) for m in means) > 50.0 * max(min(abs(m) for m in means if m != 0.0) if any(m != 0.0 for m in means) else 1.0, 1e-6):
         ax_left.set_yscale("symlog", linthresh=1.0)
     ax_left.set_xticks(x)
@@ -327,23 +333,11 @@ class WCEReport:
         return tmp.format_system_parameter_table_tex()
 
     def to_results_latex(self) -> str:
-        def _esc(val: Any) -> str:
-            return (
-                str(val)
-                .replace("&", "\\&")
-                .replace("%", "\\%")
-                .replace("$", "\\$")
-                .replace("#", "\\#")
-                .replace("_", "\\_")
-                .replace("^", "\\^{}")
-                .replace("~", "\\~{}")
-            )
-
         lines = [
             "% Requires \\usepackage{booktabs}",
             "\\begin{table}[t]",
             "  \\centering",
-            f"  \\caption{{Multi-Seed Wireless Environment Benchmark \\& Rigor Audit on {_esc(self.task_name)} ({len(self.seeds)} seeds).}}",
+            f"  \\caption{{Multi-Seed Wireless Environment Benchmark \\& Rigor Audit on {escape_latex_text(self.task_name)} ({len(self.seeds)} seeds).}}",
             "  \\label{tab:wannado_wce_results}",
             "  \\begin{tabular}{lllccc}",
             "    \\toprule",
@@ -352,12 +346,14 @@ class WCEReport:
         ]
         for s in self.block_summaries:
             st = s.seed_stats
-            aud = "PASS" if (s.audit is None or s.audit.passed) else "WARN"
+            aud = "NOT RUN" if s.audit is None else "PASS" if s.audit.passed else "WARN"
             ckey = str(s.citation.get("key", "")).strip()
             ref_str = f"\\cite{{{ckey}}}" if ckey else "--"
+            mean_std = rf"${st['mean']:.3f} \pm {st['std']:.3f}$" if st else "N/A"
+            iqm = f"{st['iqm']:.3f}" if st else "N/A"
             lines.append(
-                f"    {_esc(s.display_name)} & \\texttt{{{_esc(s.primary_metric_name)}}} & {ref_str} & "
-                f"${st['mean']:.3f} \\pm {st['std']:.3f}$ & {st['iqm']:.3f} & {aud} \\\\"
+                f"    {escape_latex_text(s.display_name)} & \\texttt{{{escape_latex_text(s.primary_metric_name)}}} & {ref_str} & "
+                f"{mean_std} & {iqm} & {aud} \\\\"
             )
         lines.extend(["    \\bottomrule", "  \\end{tabular}", "\\end{table}", ""])
         return "\n".join(lines)
@@ -401,11 +397,13 @@ class WCEReport:
         ])
         for s in self.block_summaries:
             st = s.seed_stats
-            aud = "PASS" if (s.audit is None or s.audit.passed) else f"WARN ({', '.join(s.audit.red_flags)})"
+            aud = "NOT RUN" if s.audit is None else "PASS" if s.audit.passed else f"WARN ({', '.join(s.audit.red_flags)})"
             ckey = str(s.citation.get("key", "--"))
+            mean_std = f"{st['mean']:.3f} ± {st['std']:.3f}" if st else "N/A"
+            iqm = f"{st['iqm']:.3f}" if st else "N/A"
             lines.append(
                 f"| **{s.display_name}** (`{s.block_id}`) | `{s.era}` | `{s.primary_metric_name}` | "
-                f"{st['mean']:.3f} ± {st['std']:.3f} | {st['iqm']:.3f} | {aud} | `@{ckey}` |"
+                f"{mean_std} | {iqm} | {aud} | `@{ckey}` |"
             )
         lines.append("")
 
@@ -598,11 +596,7 @@ def evaluate_wce_suite(
     preflights: dict[str, PreflightReport] = {}
     summaries: list[BlockExperimentSummary] = []
     distributions: dict[str, list[float]] = {}
-    has_baseline = bool(resolved_baselines) or any(
-        (cards_by_id.get(b, {}).get("family") == "baselines" or cards_by_id.get(b, {}).get("era") == "classic")
-        for b in eval_items
-        if isinstance(b, str)
-    )
+    has_baseline = any(is_classic_reference(cards_by_id.get(bid, {})) for bid in seen_ids)
 
     for item in eval_items:
         bid, fn = _resolve_block_runner(item)
@@ -633,8 +627,18 @@ def evaluate_wce_suite(
             if run_audit
             else None
         )
-        primary_metric = audit.primary_metric_name if audit is not None else next(iter(seed_runs[0].metrics.keys()), "elapsed")
-        metric_vals = [float(r.metrics.get(primary_metric, 0.0)) for r in seed_runs]
+        if audit is not None:
+            primary_metric = audit.primary_metric_name
+            seed_stats = dict(audit.seed_stats)
+        else:
+            primary_metric = next(iter(seed_runs[0].metrics), "")
+            values = [r.metrics[primary_metric] for r in seed_runs if primary_metric in r.metrics]
+            complete = len(values) == len(seed_runs) and all(math.isfinite(v) for v in values)
+            seed_stats = aggregate_seed_stats(values) if complete else {}
+
+        serialized_runs = [r.to_summary_dict() for r in seed_runs]
+        for run in serialized_runs:
+            run["metrics"] = {k: v if math.isfinite(v) else None for k, v in run["metrics"].items()}
 
         # Capture first-seed 1D SNR/SINR/rate vector for diagnostic CDF plotting
         first_tensors = seed_runs[0].tensors
@@ -656,7 +660,7 @@ def evaluate_wce_suite(
                 era=card.get("era", "standard"),
                 seeds=[int(s) for s in seeds],
                 primary_metric_name=primary_metric,
-                seed_stats=aggregate_seed_stats(metric_vals),
+                seed_stats=seed_stats,
                 mean_elapsed_sec=float(np.mean([r.elapsed_seconds for r in seed_runs])),
                 config=seed_runs[0].config,
                 citation=card.get("citation", {}),
@@ -664,7 +668,7 @@ def evaluate_wce_suite(
                 mechanisms_used=[m.to_dict() for m in mechs],
                 parameter_provenance=seed_runs[0].parameter_provenance,
                 audit=audit,
-                seed_runs=[r.to_summary_dict() for r in seed_runs],
+                seed_runs=serialized_runs,
             )
         )
 

@@ -85,10 +85,14 @@ def provision_ls_lmmse_csi(config: CSIEstimatorConfig | None = None, **overrides
     set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)
 
+    if not -1.0 <= cfg.corr_rho <= 1.0:
+        raise ValueError("corr_rho must lie in [-1, 1] for a positive semidefinite covariance.")
     idx = torch.arange(cfg.dim, device=dev, dtype=torch.float32)
     r_h = torch.pow(cfg.corr_rho, torch.abs(idx.unsqueeze(0) - idx.unsqueeze(1)))
     eigvals, eigvecs = torch.linalg.eigh(r_h)
-    r_sqrt = ((eigvecs * torch.sqrt(eigvals.clamp(min=1e-7))) @ eigvecs.T).to(torch.complex64)
+    cutoff = torch.finfo(eigvals.dtype).eps * cfg.dim * eigvals.max()
+    eigvals = torch.where(eigvals > cutoff, eigvals, 0.0)
+    r_sqrt = ((eigvecs * torch.sqrt(eigvals)) @ eigvecs.T).to(torch.complex64)
 
     z = complex_normal((cfg.batch_size, cfg.dim), device=dev)
     h_true = torch.einsum("ij,bj->bi", r_sqrt, z)
@@ -100,8 +104,8 @@ def provision_ls_lmmse_csi(config: CSIEstimatorConfig | None = None, **overrides
     # LS estimate: h_ls = y_pilot
     h_ls = y_pilot
     # LMMSE filter: W = R_H (R_H + sigma^2 I)^-1
-    r_c = r_h.to(torch.complex64)
-    w_lmmse = r_c @ torch.linalg.inv(r_c + noise_var * torch.eye(cfg.dim, dtype=torch.complex64, device=dev))
+    shrinkage = eigvals / (eigvals + noise_var)
+    w_lmmse = ((eigvecs * shrinkage) @ eigvecs.T).to(torch.complex64)
     h_lmmse = torch.einsum("ij,bj->bi", w_lmmse, y_pilot)
 
     sig_pow = torch.mean(h_true.abs().pow(2).sum(dim=-1)).item()

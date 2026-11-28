@@ -70,6 +70,8 @@ def provision_wifi_sensing_80211bf(config: WiFiSensingConfig | None = None, **ov
     cfg = config or WiFiSensingConfig()
     if overrides:
         cfg = WiFiSensingConfig(**{**asdict(cfg), **overrides})
+    if min(cfg.num_packets, cfg.batch_size, cfg.num_subcarriers) < 1:
+        raise ValueError("Wi-Fi CSI needs at least one packet, batch element and subcarrier.")
     t0 = time.perf_counter()
     set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)
@@ -107,7 +109,7 @@ def provision_wifi_sensing_80211bf(config: WiFiSensingConfig | None = None, **ov
         tensors={"csi_stream": csi, "h_static": h_static, "h_dynamic": h_dyn},
         metrics={
             "dynamic_to_static_power_db": cfg.dynamic_to_static_ratio_db,
-            "csi_temporal_variance": float(torch.mean(torch.var(csi.abs(), dim=1)).item()),
+            "csi_temporal_variance": float(torch.mean(torch.var(csi.abs(), dim=1, correction=0 if cfg.num_packets == 1 else 1)).item()),
             "cosr_effective_sinr_db": cosr_sinr_db,
             "mean_channel_power": float(torch.mean(csi.abs().pow(2)).item()),
         },

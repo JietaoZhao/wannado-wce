@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from wannado.wce.core.adapters import ChannelModuleAdapter, WirelessGymEnvAdapter
-from wannado.wce.core.geometry import nearfield_spherical_steering, upa_element_coordinates
+from wannado.wce.core.geometry import nearfield_spherical_steering, upa_element_coordinates, upa_farfield_steering
 from wannado.wce.core.types import ProvisionResult
 from wannado.wce.core.units import (
     SPEED_OF_LIGHT_MPS,
@@ -117,6 +117,7 @@ class ComposedWirelessEnv:
         self.enable_spatial_consistency = bool(enable_spatial_consistency)
         self.rf_impairments = rf_impairments
         self._rng = np.random.default_rng(self.seed)
+        self._sample_rng = np.random.default_rng([self.seed, 1])
         self._blocks = set(spec.blocks_selected)
 
         # Shared physical constants across all coupled blocks
@@ -135,7 +136,7 @@ class ComposedWirelessEnv:
 
         from scipy import special
 
-        self.temporal_rho = float(np.clip(special.j0(2.0 * math.pi * self.fd_hz * self.slot_sec), -0.999, 0.999))
+        self.temporal_rho = float(np.clip(special.j0(2.0 * math.pi * self.fd_hz * self.slot_sec), -1.0, 1.0))
         self.noise_w = thermal_noise_power_watt(spec.bandwidth_hz, noise_figure_db=spec.noise_figure_db)
         self.tx_w = dbm_to_watt(spec.tx_power_dbm)
         self.rayleigh_zr = rayleigh_distance_m(spec.aperture_m, self.fc_hz)
@@ -161,6 +162,8 @@ class ComposedWirelessEnv:
         self._shadow_db = np.zeros(self.batch_size, dtype=np.float64)
         self._is_los = np.ones(self.batch_size, dtype=bool)
         self._altitudes_m = np.full(self.batch_size, float(spec.uav_altitude_m), dtype=np.float64)
+        self._last_served_bits = np.zeros(self.batch_size, dtype=np.float64)
+        self._last_rx_w = np.zeros(self.batch_size, dtype=np.float64)
         self._last_eff_snr_lin: np.ndarray | None = None
         self._last_se: np.ndarray | None = None
         self._effective_tx_gain_boost = 1.0
@@ -182,9 +185,10 @@ class ComposedWirelessEnv:
             return "InH"
         return "UMa"
 
-    def _draw_complex_cn(self, shape: tuple[int, ...]) -> np.ndarray:
+    def _draw_complex_cn(self, shape: tuple[int, ...], rng: np.random.Generator | None = None) -> np.ndarray:
+        rng = self._rng if rng is None else rng
         return (
-            (self._rng.normal(size=shape) + 1j * self._rng.normal(size=shape)) / math.sqrt(2.0)
+            (rng.normal(size=shape) + 1j * rng.normal(size=shape)) / math.sqrt(2.0)
         ).astype(np.complex64)
 
     def _ntn_slant_m(self, elev_deg: float) -> float:
@@ -210,12 +214,11 @@ class ComposedWirelessEnv:
         if "ntn_leo_satellite" in self._blocks:
             elev_deg = float(np.clip(self.spec.ntn_elevation_deg, 10.0, 90.0))
             elev_for_atm = elev_deg
-            slant_m = float(np.mean(dists)) if (explicit_distance_override and float(np.mean(dists)) > 1e4) else self._ntn_slant_m(elev_deg)
-            self._dists_2d = np.full(self.batch_size, slant_m, dtype=np.float64)
+            slant_m = dists
             ntn = interpolate_ntn_params("urban", elev_deg, fc_ghz=self.spec.carrier_fc_ghz)
             if redraw_shadow:
                 self._is_los = self._rng.uniform(0.0, 1.0, size=self.batch_size) < ntn["los_prob"]
-            fspl_db = 32.45 + 20.0 * math.log10(max(self.spec.carrier_fc_ghz, 0.1)) + 20.0 * math.log10(slant_m)
+            fspl_db = 32.45 + 20.0 * math.log10(max(self.spec.carrier_fc_ghz, 0.1)) + 20.0 * np.log10(slant_m)
             clutter_db = np.where(self._is_los, 0.0, ntn["clutter_loss_db"])
             # Satellite EIRP spot-beam + high-gain VSAT/phased-array link budget compensation (~38 dBi net E2E RX/array offset)
             antenna_comp_db = 38.0
@@ -225,7 +228,7 @@ class ComposedWirelessEnv:
                 elevation_deg=elev_deg,
             )
             sf_db = np.where(self._is_los, ntn["sf_std_db"], ntn["sf_nlos_db"])
-            eff_dist_m = np.full(self.batch_size, slant_m, dtype=np.float64)
+            eff_dist_m = slant_m
 
         elif "uav_air_to_ground" in self._blocks:
             h_arr = np.asarray(altitudes_m if altitudes_m is not None else self._altitudes_m, dtype=np.float64)
@@ -324,23 +327,24 @@ class ComposedWirelessEnv:
         self._pathloss_db = np.asarray(pl_db, dtype=np.float64) + self._shadow_db
         return np.asarray(db_to_linear(-self._pathloss_db), dtype=np.float64)
 
-    def _build_spatial_manifold_los(self, batch_n: int, dists_m: np.ndarray) -> np.ndarray:
+    def _build_spatial_manifold_los(self, batch_n: int, dists_m: np.ndarray, rng: np.random.Generator | None = None) -> np.ndarray:
         """Build normalized (B, N_rx, N_tx) spherical near-field or planar far-field steering tensor."""
+        rng = self._rng if rng is None else rng
         d_tensor = torch.as_tensor(dists_m, dtype=torch.float32)
-        angles = torch.as_tensor(self._rng.uniform(-1.0, 1.0, size=batch_n), dtype=torch.float32)
-        if "nearfield_xlmimo_thz" in self._blocks or float(np.min(dists_m)) < self.rayleigh_zr:
-            pts = torch.stack([d_tensor * torch.sin(angles), d_tensor * torch.cos(angles), torch.zeros_like(d_tensor)], dim=-1)
-            a_tx = nearfield_spherical_steering(self._elem_coords, pts, self.fc_hz)  # (B, Nt) unit-norm
-        else:
-            tx_idx = torch.arange(self._n_tx, dtype=torch.float32)
-            phase = -math.pi * torch.sin(angles).unsqueeze(-1) * tx_idx
-            a_tx = torch.complex(torch.cos(phase), torch.sin(phase)) / math.sqrt(self._n_tx)
+        angles = torch.as_tensor(rng.uniform(-1.0, 1.0, size=batch_n), dtype=torch.float32)
+        nx, ny = _factor_tx_dims(self._n_tx)
+        a_tx = upa_farfield_steering(nx, ny, angles, torch.full_like(angles, math.pi / 2))
+        near = torch.ones_like(d_tensor, dtype=torch.bool) if "nearfield_xlmimo_thz" in self._blocks else d_tensor < self.rayleigh_zr
+        if torch.any(near):
+            r, az = d_tensor[near], angles[near]
+            pts = torch.stack([r * torch.sin(az), r * torch.cos(az), torch.zeros_like(r)], dim=-1)
+            a_tx[near] = nearfield_spherical_steering(self._elem_coords, pts, self.fc_hz)
 
-        rx_angles = torch.as_tensor(self._rng.uniform(-1.2, 1.2, size=batch_n), dtype=torch.float32)
+        rx_angles = torch.as_tensor(rng.uniform(-1.2, 1.2, size=batch_n), dtype=torch.float32)
         rx_idx = torch.arange(self._n_rx, dtype=torch.float32)
         rx_phase = -math.pi * torch.sin(rx_angles).unsqueeze(-1) * rx_idx
         a_rx = torch.complex(torch.cos(rx_phase), torch.sin(rx_phase)) / math.sqrt(self._n_rx)
-        phi0 = self._rng.uniform(0.0, 2.0 * math.pi, size=(batch_n, 1, 1))
+        phi0 = rng.uniform(0.0, 2.0 * math.pi, size=(batch_n, 1, 1))
         h_steer = math.sqrt(self._n_rx * self._n_tx) * np.exp(1j * phi0) * torch.einsum(
             "bn,bm->bnm", a_rx.to(torch.complex64), a_tx.to(torch.complex64).conj()
         ).numpy()
@@ -387,11 +391,12 @@ class ComposedWirelessEnv:
             self._g_ris_prev = None
             self._hr_ris_prev = None
 
-    def reset(self, *, seed: int | None = None) -> ComposedSlotOutput:
+    def reset(self, *, seed: int | None = None, bandwidth_fractions: np.ndarray | None = None) -> ComposedSlotOutput:
         """Reset channel trajectories, queue states, and slot counter deterministically."""
         if seed is not None:
             self.seed = int(seed)
         self._rng = np.random.default_rng(self.seed)
+        self._sample_rng = np.random.default_rng([self.seed, 1])
         self._slot_idx = 0
         self._queue_bits = np.zeros(self.batch_size, dtype=np.float64)
         self._total_arrivals = 0
@@ -400,20 +405,20 @@ class ComposedWirelessEnv:
         if self._spatial_field is not None:
             self._spatial_field.reset(seed=self.seed + 71)
         self._init_topology()
-        return self.step()
+        return self.step(bandwidth_fractions=bandwidth_fractions)
 
     def sample_channel_tensor(self, batch_size: int) -> torch.Tensor:
         """Sample a stateless unit-power (E[|H|^2]=1) complex64 MIMO channel batch without mutating episode queues."""
         b = max(1, int(batch_size))
-        h_scat = self._draw_complex_cn((b, self._n_rx, self._n_tx))
+        h_scat = self._draw_complex_cn((b, self._n_rx, self._n_tx), self._sample_rng)
         d_sub = np.resize(self._dists_2d, b)
         los_mask = np.resize(self._is_los, b)
-        h_los = self._build_spatial_manifold_los(b, d_sub)
+        h_los = self._build_spatial_manifold_los(b, d_sub, self._sample_rng)
         k_ratio = np.where(los_mask, 4.0, 0.0)[:, None, None]
         h_out = (np.sqrt(k_ratio / (k_ratio + 1.0)) * h_los + np.sqrt(1.0 / (k_ratio + 1.0)) * h_scat).astype(np.complex64)
         if self._has_ris and self._n_ris > 0:
-            g_s = self._draw_complex_cn((b, self._n_ris, self._n_tx))
-            hr_s = self._draw_complex_cn((b, self._n_rx, self._n_ris))
+            g_s = self._draw_complex_cn((b, self._n_ris, self._n_tx), self._sample_rng)
+            hr_s = self._draw_complex_cn((b, self._n_rx, self._n_ris), self._sample_rng)
             h_ref = h_out[:, 0, :]
             v_d = h_ref.conj() / np.maximum(np.linalg.norm(h_ref, axis=-1, keepdims=True), 1e-9)
             g_p = np.einsum("bmk,bk->bm", g_s, v_d)
@@ -456,11 +461,29 @@ class ComposedWirelessEnv:
         ris_scale: float | None = None,
         power_scale: float | None = None,
         per_user_power_weights: np.ndarray | Sequence[float] | None = None,
+        bandwidth_fractions: np.ndarray | None = None,
         rain_rate_mm_hr: float | None = None,
     ) -> ComposedSlotOutput:
         """Advance physical channel, 2-hop RIS cascade, causal CSI precoding, 6G PHY, and traffic queues by 1 slot."""
+        if bandwidth_fractions is not None:
+            bandwidth_fractions = np.asarray(bandwidth_fractions, dtype=np.float64)
+            if (bandwidth_fractions.shape != (self.batch_size,) or not np.all(np.isfinite(bandwidth_fractions))
+                    or np.any(bandwidth_fractions < 0.0) or bandwidth_fractions.sum() > 1.0 + 1e-12):
+                raise ValueError("bandwidth_fractions must specify finite nonnegative shares of one bandwidth budget.")
         if positions_3d is not None:
             tx_pos_3d, rx_pos_3d = positions_3d
+
+        for name, value in (("packet_bits", packet_bits), ("distances_m", distances_m),
+                            ("per_user_power_weights", per_user_power_weights)):
+            if value is not None:
+                values = np.broadcast_to(np.asarray(value, dtype=np.float64), (self.batch_size,))
+                if not np.isfinite(values).all() or np.any(values < 0.0):
+                    raise ValueError(f"{name} must contain finite nonnegative values.")
+        for name, scalar in (("power_scale", power_scale), ("ris_scale", ris_scale), ("rain_rate_mm_hr", rain_rate_mm_hr)):
+            if scalar is not None and (not math.isfinite(scalar) or scalar < 0):
+                raise ValueError(f"{name} must be finite and nonnegative.")
+        if action is not None and not np.all(np.isfinite(np.asarray(action, dtype=np.float64))):
+            raise ValueError("action must be finite.")
 
         topology_updated = rain_rate_mm_hr is not None
         explicit_dist = False
@@ -468,14 +491,14 @@ class ComposedWirelessEnv:
         if tx_pos_3d is not None or rx_pos_3d is not None:
             tx_arr = np.zeros((self.batch_size, 3), dtype=np.float64) if tx_pos_3d is None else np.asarray(tx_pos_3d, dtype=np.float64)
             rx_arr = np.zeros((self.batch_size, 3), dtype=np.float64) if rx_pos_3d is None else np.asarray(rx_pos_3d, dtype=np.float64)
-            if tx_arr.ndim == 1:
-                tx_arr = np.broadcast_to(tx_arr, (self.batch_size, 3))
-            if rx_arr.ndim == 1:
-                rx_arr = np.broadcast_to(rx_arr, (self.batch_size, 3))
+            tx_arr = np.broadcast_to(tx_arr, (self.batch_size, 3))
+            rx_arr = np.broadcast_to(rx_arr, (self.batch_size, 3))
+            if not np.isfinite(tx_arr).all() or not np.isfinite(rx_arr).all():
+                raise ValueError("Transmitter and receiver positions must be finite.")
             diff_3d = rx_arr - tx_arr
             d_horiz = np.hypot(diff_3d[:, 0], diff_3d[:, 1])
             d_3d = np.linalg.norm(diff_3d, axis=-1)
-            self._dists_2d = np.maximum(d_horiz, np.maximum(d_3d * 0.25, 1.0))
+            self._dists_2d = np.maximum(d_3d if "ntn_leo_satellite" in self._blocks else d_horiz, 1.0)
             self._coords_2d = diff_3d[:, :2].copy()
             altitudes_override = np.maximum(np.abs(diff_3d[:, 2]), 1.5)
             self._altitudes_m = altitudes_override
@@ -504,8 +527,10 @@ class ComposedWirelessEnv:
         act_label: int | float | str | None = None
         user_pow_weights = np.ones(self.batch_size, dtype=np.float64)
         if per_user_power_weights is not None:
-            w_arr = np.broadcast_to(np.asarray(per_user_power_weights, dtype=np.float64), (self.batch_size,)).clip(min=0.05)
-            user_pow_weights = w_arr / max(float(np.mean(w_arr)), 1e-9)
+            w_arr = np.broadcast_to(np.asarray(per_user_power_weights, dtype=np.float64), (self.batch_size,))
+            peak = float(np.max(w_arr))
+            scaled = w_arr / peak if peak > 0.0 else w_arr
+            user_pow_weights = scaled / np.mean(scaled) if peak > 0.0 else np.zeros_like(scaled)
 
         if action is not None:
             if isinstance(action, (int, np.integer)) or (
@@ -526,7 +551,7 @@ class ComposedWirelessEnv:
                     act_label = f"vec[{a_arr.size}]"
                     tiled = np.resize(a_arr, self.batch_size)
                     exp_w = np.exp(np.clip(tiled - np.max(tiled), -6.0, 6.0))
-                    user_pow_weights = (exp_w / np.mean(exp_w)).clip(min=0.05)
+                    user_pow_weights = exp_w / np.mean(exp_w)
                     act_power_cost = 0.08
                 else:
                     a_val = float(a_arr[0]) if a_arr.size > 0 else 0.0
@@ -650,8 +675,12 @@ class ComposedWirelessEnv:
 
             if self._n_tx > 1:
                 reg_alpha = float(self.batch_size) / max(float(np.median(nominal_snr_est)), 0.1)
-                gram_mu = np.conj(h_mu_est).T @ h_mu_est + reg_alpha * np.eye(self._n_tx, dtype=np.complex64)
-                w_rzf = np.linalg.solve(gram_mu, np.conj(h_mu_est).T)  # (Nt, K)
+                # Work in the singular basis: forming H^H H erases small regularizers
+                # and can make even the regularized solve singular at high SNR.
+                u, singular, vh = np.linalg.svd(h_mu_est.astype(np.complex128), full_matrices=False)
+                cutoff = singular[0] * max(h_mu_est.shape) * np.finfo(np.float64).eps
+                weights = np.where(singular > cutoff, singular / (singular**2 + reg_alpha), 0.0)
+                w_rzf = (vh.conj().T * weights) @ u.conj().T
                 col_norms = np.linalg.norm(w_rzf, axis=0, keepdims=True)
                 w_mat = w_rzf / np.maximum(col_norms, 1e-9)
             else:
@@ -697,22 +726,17 @@ class ComposedWirelessEnv:
                 * rcs_m2
                 / (((4.0 * math.pi) ** 3) * np.maximum(self._dists_2d, 1.0) ** 4)
             )
-            sensing_snr = np.maximum(p_sense_w * radar_gain / total_sense_noise, 1e-9)
+            sensing_snr = p_sense_w * radar_gain / total_sense_noise
             bw = max(self.spec.bandwidth_hz, 1.0)
             b_rms2 = (bw ** 2) / 12.0
             round_trip_factor = 1.0 if "bistatic" in (self.spec.topology_type or "").lower() else 2.0
-            crb_range_m = float(
-                np.median(
-                    SPEED_OF_LIGHT_MPS
-                    / (
-                        round_trip_factor
-                        * 2.0
-                        * math.sqrt(2.0)
-                        * math.pi
-                        * np.sqrt(np.maximum(b_rms2 * sensing_snr, 1e-12))
-                    )
-                )
-            )
+            denominator = round_trip_factor * 2.0 * math.sqrt(2.0) * math.pi * np.sqrt(b_rms2 * sensing_snr)
+            # An unobserved link has an unbounded CRB. A finite median still
+            # exists when more than half the links have a finite bound.
+            bounds = np.full(self.batch_size, np.inf)
+            np.divide(SPEED_OF_LIGHT_MPS, denominator, out=bounds, where=denominator > 0)
+            median_bound = float(np.median(bounds))
+            crb_range_m = median_bound if math.isfinite(median_bound) else None
         else:
             rx_w = raw_rx_w
             crb_range_m = None
@@ -745,7 +769,12 @@ class ComposedWirelessEnv:
         else:
             arr_bits = self._draw_slot_arrivals_bits()
         cap_bits_per_slot = se * self.spec.bandwidth_hz * self.slot_sec
-        self._queue_bits = np.maximum(self._queue_bits + arr_bits - cap_bits_per_slot, 0.0)
+        if bandwidth_fractions is not None:
+            cap_bits_per_slot *= bandwidth_fractions
+        backlog = self._queue_bits + arr_bits
+        self._last_served_bits = np.minimum(backlog, cap_bits_per_slot)
+        self._queue_bits = backlog - self._last_served_bits
+        self._last_rx_w = rx_w.copy()
         self._last_eff_snr_lin = eff_snr_post.copy()
         self._last_se = se.copy()
 
@@ -884,6 +913,8 @@ class ComposedWirelessEnv:
         - ``multi_user=True``: ``4 * batch_size + 4`` per-user state (estimated gain, SNR dB, queue backlog,
           LoS state + global metrics) and ``batch_size`` continuous power allocation actions.
         """
+        if self.spec.csi_assumption == "ideal_genie_baseline":
+            raise ValueError("The ideal_genie_baseline CSI model cannot supply a causal Gym policy observation.")
         step_state = {"count": 0}
         obs_dim = (4 * self.batch_size + 4) if multi_user else 4
         use_cont = bool(continuous_actions or multi_user)
